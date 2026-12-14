@@ -1,9 +1,140 @@
-# decks4all — 1.2
+# decks4all — 1.34
 
-Two decks on one 720x720 screen, XDJ-style. Runs on PortMaster handhelds
+One or two decks with WiFi control/library sync. Runs on PortMaster handhelds
 and on Windows, macOS and Linux computers (see *On a computer*).
 
+When browsing a shared host library from Deck A or Deck B, highlight a track
+and press L2 to open its grid editor. Edits, BPM, first beat, and hot cues are
+saved on the host. The handheld receives a temporary waveform preview. The
+left stick scrubs, the right stick fine scrubs, A sets the downbeat, and Start
+toggles preview on the host. Press B to close the editor. Hold Start with a
+hot cue button to set it. Holding the hot cue button for 650 ms deletes it.
+
 By Kim Schultz · @kimschultz.jpg · kimschultz.com.br
+
+## Single Deck
+
+Open BROWSE with START, then press R2 for Settings. Open Layout, choose
+Single Deck and return with B. Switching unloads the second deck. Stop it
+first. Use Y to load your local track. B selects a silent reference track after analysis. Press START to
+switch between the player and browser.
+
+| On the player | Action |
+|---|---|
+| A / B | Play or pause / cue |
+| X / Y | Master Tempo (key lock) / open or close mixer |
+| L3 / R3 | Headphone cue (PFL) / sync |
+| SELECT + R3 | Reset tempo |
+| Left stick left / right | Jog |
+| Left stick up / down | FX 1 / FX 2. Push first, then tap SELECT to lock or unlock that slot. |
+| Right stick left / right | Decrease / increase tempo |
+| Right stick up / down | Raise / lower channel level |
+| SELECT + Y | Auto beat loop, press again to exit |
+| L2 / R2 | Halve / double the loop |
+| SELECT + X | Reloop or exit |
+| L1 / R1 | Beat jump back / forward |
+| SELECT + L1 / R1 | Halve / double jump size |
+| D-pad left / right | Move crossfader |
+| D-pad up / down | Zoom waveform |
+| SELECT + up / down | Toggle quantize / center crossfader |
+| SELECT + left / right | Crossfader fully A / B |
+| Hold START + D-pad LEFT / UP / DOWN / RIGHT | Hot cues 1 / 2 / 3 / 4 |
+| Hold START + Y / X / B / A | Hot cues 5 / 6 / 7 / 8 |
+| START + L1 | Switch A–D / E–H banks |
+| SELECT + B | Open or close mixer |
+| D-pad in mixer | Left/right select a fader, up/down adjust it |
+| START + R1 | Switch the beat master between players |
+| START + L2 / R2 | Manual loop in / out |
+| START + L3 / R3 | Slip / vinyl jog |
+| PERFORM 2/2 | Key shift ±1 semitone, reset, reverse, slip reverse and quantize grid |
+
+For a physical MIDI jog wheel, open Button & MIDI mapping. Choose a jog
+wheel row, press X, and turn the wheel. Use 1/127 for two’s complement
+relative CC or 65/63 for a wheel centered at 64. Use the Deck A row for
+the local player in Single Deck, including on the Deck B handheld.
+A wheel nudges during playback and scrubs while paused or in Vinyl mode.
+
+Both titles and covers share the upper left. A stays left, B stays right,
+and the filled letter indicates the local player. The key appears below each
+title, before the artist. Tap the follower’s header to give it beat master
+control. The four equal buttons are MT, SYNC, PFL and BROWSE. Album art comes from
+embedded JPEG or PNG pictures (MP3 ID3, FLAC or WAV/AIFF ID3), a same-name
+image such as Track.jpg, or a folder cover such as cover.jpg or folder.png.
+The record icon marks a missing cover. Paired players share artist names
+and 48 × 48 thumbnails with the waveform on your private LAN.
+
+PERFORM has two pages in Single Deck. The second page provides key shift from
+-12 to +12 semitones, reverse toggle, momentary slip reverse, jump-size controls
+and the cue/loop quantize grid. Key shift is carried in the paired guide.
+
+The upper strip shows the other player at the same time scale. The center
+line marks both playheads. In standalone mode B starts a looping visual
+reference from its analyzed cue. It makes no sound and uses no second decoder.
+In multiplayer, the remote peaks and track title replace this reference.
+
+Hot cues A–H, their loops and ten memory points are saved in the analysis
+cache. Store an empty hot cue to set it and trigger it again to play. A memory
+call pauses and sets the cue. Slip resumes the underlying beat after a held
+hot cue, loop, scratch or reverse. Vinyl changes the jog stick from pitch bend
+to scratch. Reverse, delete last hot cue and delete memory are assignable
+in Button & MIDI mapping. PERFORM exposes the main controls on touchscreens.
+
+Single and multiplayer use the same profile. In Button & MIDI mapping,
+select **Mapping bank** to switch between profiles. Left and right change
+the screen whose controls you're editing.
+Local transport is mapped to Deck A even on network player B.
+
+## Two handhelds
+
+1. Use the same 1.34 build on both units. Join the same trusted private LAN and select Single Deck Multiplayer
+   on both. In Settings → Sync over WiFi choose A on one, B on the other.
+2. Match session, mixer sharing and audio routing. Choose CONNECT on both.
+   The status should show the peer IP. UDP broadcast and ports 46820 and
+   46821 must be available. Session numbers separate groups but provide
+   no authentication. Disconnect before changing options.
+3. Load separate tracks and wait for analysis. The first playing deck leads.
+   A wins a simultaneous start. The follower locks BPM and beat phase within
+   its pitch range. Use START + R1, the other track header or the Beat master
+   row to transfer control. Pausing or changing tracks on the master passes
+   control to the other playing deck. Turn SYNC off to adjust follower tempo. Transport and headphone cue stay local.
+   Both Players shares both channels. Own Channel shares crossfader and
+   master while each player adjusts their own channel. A Controls Mix
+   gives A control of both channels.
+4. Audio stays local to each device. Combine the two physical outputs
+   externally if you need one master feed. WiFi carries only control, beat
+   synchronization, artwork and library metadata.
+
+## DVS, XML and external beats
+
+* In Settings → DVS decoder, select the stereo input, timecode format,
+  deck and relative or absolute mode. Select START to enable capture.
+  Use a line-level stereo signal from a compatible preamp or player.
+  On a Zoom U-24 use inputs 1 and 2 and disable input monitoring.
+  Relative mode tracks speed and direction. Absolute also follows the needle.
+  Stop decoding to return to internal control. Capture is off at launch.
+* Put a rekordbox collection XML export in a browsable folder and open the
+  XML as a folder. The app reads available audio files and TrackID playlists,
+  the first constant grid and hot and memory cues or loops. Local edits win.
+  Mount network music through your OS first. If absolute locations differ,
+  preserve paths below Music next to the XML or place tracks beside the XML.
+  Use unique filenames for that fallback. Nested playlists are listed flat.
+  Private databases, cloud services and live rekordbox sharing are unsupported.
+* To listen for external beat broadcasts select Single Deck, then Sync over
+  WiFi → Beat source → DJ LINK IN and the player's number (1–6). Connect and
+  play an analyzed track on that unit. UDP 50001 must reach this device.
+  This mode receives timing only. Select DECKS4ALL again for multiplayer.
+
+## Double screen
+
+Choose Double Deck first, then Layout → Double screen. Single A + Single B
+uses the same engine and audio device for both windows. Use SYNC on the
+following player after loading. Double + Browser / Grid keeps the decks on
+A while B shows the browser or L2 grid editor. START changes input focus
+between player and browser. Mixer on screens selects both, A, B or neither.
+The grid editor occupies the entire second view while editing. Dual windows
+use double-deck gamepad mappings. Handheld support requires two SDL displays.
+
+## Double Deck reference
 
 ## Screens
 Made for 720x720 (R36 Ultra, RGB30 and alike) -- there it looks exactly as
@@ -18,11 +149,13 @@ in `log.txt` (`screen:` line).
 ## RG40XX V on KNULLI
 [PortMaster lists the RG40XX V](https://portmaster.games/installation/supported-handhelds/)
 as a 640×480, one-stick handheld supported by KNULLI. This port uses the
-same aarch64 PortMaster package as the dual-stick layout.
+same aarch64 PortMaster package as the dual-stick layout. The single-stick
+deck-focus walkthrough below assumes **Double Deck**, the default player
+mode. **Single Deck** is a separate player mode under Settings > Layout.
 
 1. If needed, install PortMaster from KNULLI: **Start > Device Settings >
    Install PortMaster**. See the [KNULLI PortMaster guide](https://knulli.org/systems/portmaster/).
-2. Extract `decks4all-1.2-PortMaster.zip` into `roms/ports/` on the storage
+2. Extract `decks4all-1.34-PortMaster.zip` into `roms/ports/` on the storage
    KNULLI uses for games. Check for both `roms/ports/decks4all.sh` and
    `roms/ports/decks4all/`; there should not be an extra zip-named folder
    around them. Back up `roms/ports/decks4all/data/` and any custom `pad.conf`
@@ -37,12 +170,18 @@ on both decks. Confirm the face buttons by position (Y left, B bottom, X
 top, A right), then try Grid Editor and the menu Quit. For a hardware test,
 also check stick travel and click, audio with key lock on both decks, and
 DSP/FPS and memory with stem tracks. Try USB input if you use it.
-`roms/ports/decks4all/log.txt` records the detected device, panel, pad mode,
-audio driver and periodic memory use. With no overrides, the RG40XX V
-KNULLI launcher should report `input: sticks=single pad=gc`; this shows the
-profile selected, not that SDL recognized every physical input. PortMaster
-platform support is not confirmation that this app build has passed those
-physical checks.
+`roms/ports/decks4all/log.txt` is overwritten on each launch. It records
+PortMaster setup, the detected device and pad mode, and any application
+startup errors. With no overrides, the RG40XX V KNULLI launcher should
+report `input: sticks=single pad=gc`; that confirms the profile, not that
+SDL recognized every physical input.
+
+If decks4all returns to the Ports menu, check that `decks4all.sh` and the
+`decks4all/` folder are side by side, then launch once and check
+`roms/ports/decks4all/log.txt`. If no file appears, look for `[launcher]`
+messages in `system/logs/es_launch_stdout.log` or `es_launch_stderr.log`
+on the KNULLI share, if present. `es_script_stdout.log` is for system
+hooks and does not contain the port's output.
 
 ## Getting started
 Opens on BROWSE, in the folder you browsed last (at first: the music
@@ -147,18 +286,27 @@ SELECT + D-pad: ◀ ▶ crossfader hard A / B · ▼ centre · ▲ quantize.
 **SELECT + START** is the emergency exit. To exit without a chord,
 open **Browse > Settings** and choose **Quit**.
 
-## Hold START: stems
+## Hold START: hotcue layer
+In every play mode, holding START replaces the lower performance controls with
+eight colored hotcue buttons. The colors match the corresponding regions in the
+full-track overview. A physical pad or mapped MIDI control lights its on-screen
+button while held. The grid editor starts with the same eight button positions;
+its bindings can be edited independently.
+
+Stem controls remain available on their mapped MIDI actions or on any buttons
+assigned through Settings > Button & MIDI mapping.
+
+## Hold START: stem shortcuts (Double Deck)
 | | Deck A | Deck B |
 |---|---|---|
-| VOCALS mute / back | Y | B |
-| DRUMS mute / back | X | A |
 | BASS mute / back | L1 | R1 |
 | OTHER (instruments) mute / back | L2 | R2 |
 | all stems back on | L3 | R3 |
 
 START tapped alone still opens BROWSE (on release). While START is held the
-hint lines show this layer. Deck functions can be placed on the START layer
-(Settings > Button & MIDI mapping), not only stems.
+performance buttons show the hotcue layer. The face buttons default to hotcues
+in 1.34; you can assign vocals and drums to those buttons again in
+**Settings > Button & MIDI mapping**, or map them to MIDI.
 
 ## Stems
 A track with stems plays as the sum of its four parts -- vocals, drums,
@@ -334,11 +482,13 @@ The deck MIDI controls still use note/CC learn. A MIDI pad or key usually
 sends a note; a knob or fader usually sends a CC. A CC can also be used as
 a button (pressed above half). Alternatives to the stick include MIDI
 tempo and channel-volume faders, stick-FX amount (centre = off) and beat
-jump. MIDI does not expose jog; assign digital jog for pad or keyboard
-instead. USB MIDI devices the operating system exposes can be mapped after
-connecting.
+jump. For jog, map a relative MIDI encoder using the protocol your controller
+sends (**+1 / 127** or **65 / 63**), or assign digital jog to a pad or
+keyboard button. USB MIDI devices the operating system exposes can be mapped
+after connecting.
 
-Your profile remains in `data/mapping.conf` on the handheld (see
+Double Deck uses `data/mapping.conf` on the handheld; Single Deck and
+Single Deck Multiplayer use `data/mapping-single.conf` (see
 [On a computer](#on-a-computer-windows-macos-linux) for desktop paths).
 Existing pad and MIDI records still load; 1.1 files get START-layer stem
 defaults where those buttons are free. New screen, keyboard and axis
@@ -360,9 +510,10 @@ For a starting point, back up `data/mapping.conf` and copy
 It replaces the active mapping until you restore your backup. Choose
 **One-shot** in Layout. On Decks, **D-pad Up** switches focus, **Down** arms
 the START layer, **SELECT** arms the SELECT layer, and **START** opens
-Browse. In the editor, **X** switches coarse/fine and **L1/R1** seek by that
-step. This example trades the main deck zoom buttons and some SELECT
-shortcuts for button-only jog, tempo, volume and FX.
+Browse. After arming the START layer, **Y** mutes Deck A vocals instead of
+triggering hotcue 5. In the editor, **X** switches coarse/fine and **L1/R1**
+seek by that step. This example trades the main deck zoom buttons and some
+SELECT shortcuts for button-only jog, tempo, volume and FX.
 
 For a practice run: load both decks from Browse, switch stick focus with
 its own action, activate the START layer and press a stem control, then
@@ -448,6 +599,10 @@ every grid beat (high click = bar start).
 | | |
 |--|--|
 | START | play / pause |
+| Hold START + D-pad LEFT / UP / DOWN / RIGHT | Set hot cues 1 / 2 / 3 / 4 at the playhead |
+| Hold START + Y / X / B / A | Set hot cues 5 / 6 / 7 / 8 at the playhead |
+| Hold START + a hotcue button | Hold for 650 ms to delete that hot cue |
+| Hold START + L3 twice | Confirm **CLEAR ALL** and delete every hot cue |
 | Left stick / right stick | scrub (fast / fine) on dual-stick; SELECT alone toggles coarse / fine on single-stick |
 | L1 / R1 | back / forward 1 bar · L2 / R2: 16 bars |
 | **Y** | **beat on the playhead**: the nearest grid line moves exactly onto the playhead (BPM and bar count stay) |
@@ -462,6 +617,12 @@ every grid beat (high click = bar start).
 | SELECT + UP / DOWN | zoom |
 | SELECT + B | undo every change since you opened the track |
 | SELECT + X | back to the automatic grid |
+
+The grid-editor START action is tap-sensitive. A tap starts or pauses the
+preview. Holding START exposes the hotcue layer. The hotcue positions are saved
+with the track. To arm the layer without a timed hold, map **Activate START
+layer** to a separate button or key in the **Grid Editor** mapping context and
+use **One-shot** or **Latched** in Layout.
 
 Typical fix: zoom in, put the playhead on a kick, **Y**; put it on a bar
 start, **A**; then check the three DRIFT CHECK windows (early, middle and late

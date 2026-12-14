@@ -7,11 +7,12 @@
 
 typedef enum {
     IC_DECK, IC_BROWSE, IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS,
-    IC_GAIN, IC_STEMS, IC_LAYOUT, IC_EDITOR, IC_COUNT
+    IC_GAIN, IC_STEMS, IC_LAYOUT, IC_EDITOR, IC_LINK, IC_DVS, IC_COUNT
 } InputContext;
 
 /* Menu actions encode what the legacy handler did, not the physical binding. */
 #define IA_UI(layer, button) (1 + (layer) * B_COUNT + (button))
+#define IA_EDITOR_HOT_CLEAR IA_UI(LAYER_START, B_L3)
 enum {
     IA_FOCUS = 256, IA_SCRUB, IA_SELECT_LAYER, IA_START_LAYER, IA_QUIT,
     IA_JOG_LEFT, IA_JOG_RIGHT, IA_TEMPO_DOWN, IA_TEMPO_UP, IA_VOL_DOWN,
@@ -38,8 +39,11 @@ const char *input_label(int keyboard, int code);
 /* An optional mapping.conf axis setting; otherwise return the caller's default. */
 int input_axis_option(const char *name, int fallback);
 int input_axis_set(const char *name, int value);
-/* Deferred standalone action behind the default Deck START layer key. */
+/* Deferred standalone action behind an implicit Deck/Editor START layer key. */
+int input_context_start_tap(InputContext ctx, int keyboard, int code);
 int input_start_tap(int keyboard, int code);
+/* Grid Editor's semantic hotcue action, or -1 for other actions. */
+int input_editor_hotcue_slot(int action);
 
 void mapping_action_press(int action);
 void mapping_action_release(int action);
