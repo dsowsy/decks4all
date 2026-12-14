@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "input.h"
 #include "plat.h"
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -204,6 +205,9 @@ static const MenuAction *const MENU[IC_COUNT] = {
 typedef struct { int layer, code; } KeyBinding;  /* code 0 = inherit; -1 = explicitly clear */
 static KeyBinding g_key[IC_COUNT][IA_COUNT];
 static int g_menu_pad[IC_COUNT][NLAYERS][B_COUNT];
+static const char *AXIS_NAMES[] = { "swap", "invert_x", "invert_y", "deadzone", "enabled" };
+static int g_axis[] = { -1, -1, -1, -1, -1 };         /* unset: inherit pad.conf / environment */
+#define AXIS_COUNT ((int)(sizeof g_axis / sizeof *g_axis))
 /* Deck keeps legacy START's standalone action in g_pad_map, even when the
  * physical button is also the default START layer key. */
 static int g_default_select, g_default_start;
@@ -263,16 +267,12 @@ static void menu_defaults(int table[IC_COUNT][NLAYERS][B_COUNT]) {
 }
 
 /* The original fixed layout, plus the stems while START is held. */
-static void start_layer_defaults(void) {
-    int *t = g_pad_map[LAYER_START];
+static void deck_defaults(int table[NLAYERS][B_COUNT]) {
+    memset(table, 0, sizeof g_pad_map);
+    int *p = table[LAYER_PLAIN], *s = table[LAYER_SELECT], *t = table[LAYER_START];
     t[B_Y] = ACT_A_STEM_VOC; t[B_X] = ACT_A_STEM_DRM; t[B_L1] = ACT_A_STEM_BAS; t[B_L2] = ACT_A_STEM_INS;
     t[B_B] = ACT_B_STEM_VOC; t[B_A] = ACT_B_STEM_DRM; t[B_R1] = ACT_B_STEM_BAS; t[B_R2] = ACT_B_STEM_INS;
     t[B_L3] = ACT_A_STEMS_ALL; t[B_R3] = ACT_B_STEMS_ALL;
-}
-void input_reset(void) {
-    memset(g_pad_map, 0, sizeof g_pad_map);
-    int *p = g_pad_map[0], *s = g_pad_map[1];
-    start_layer_defaults();
     p[B_Y] = ACT_A_CUE;  p[B_X] = ACT_A_PLAY;  p[B_B] = ACT_B_CUE;  p[B_A] = ACT_B_PLAY;
     p[B_L1] = ACT_A_SYNC; p[B_R1] = ACT_B_SYNC; p[B_L2] = ACT_A_LOOP; p[B_R2] = ACT_B_LOOP;
     p[B_LEFT] = ACT_XF_LEFT; p[B_RIGHT] = ACT_XF_RIGHT; p[B_UP] = ACT_ZOOM_IN; p[B_DOWN] = ACT_ZOOM_OUT;
@@ -281,9 +281,14 @@ void input_reset(void) {
     s[B_L1] = ACT_A_LOOP_X2; s[B_L2] = ACT_A_LOOP_HALF; s[B_R1] = ACT_B_LOOP_X2; s[B_R2] = ACT_B_LOOP_HALF;
     s[B_LEFT] = ACT_XF_A; s[B_RIGHT] = ACT_XF_B; s[B_DOWN] = ACT_XF_CENTRE; s[B_UP] = ACT_QUANTIZE;
     s[B_L3] = ACT_A_TEMPO0; s[B_R3] = ACT_B_TEMPO0;
+}
+
+void input_reset(void) {
+    deck_defaults(g_pad_map);
     g_default_select = g_default_start = 1;
     menu_defaults(g_menu_pad);
     memset(g_key, 0, sizeof g_key);
+    for (int i = 0; i < AXIS_COUNT; i++) g_axis[i] = -1;
     g_input_revision++;
 }
 
@@ -366,7 +371,7 @@ static int slot_has_action(InputContext ctx, int layer, int keyboard, int code, 
             default_start_key(keyboard, code));
 }
 
-static int action_layer(const int layer) {
+static int action_layer(int layer) {
     return layer == LAYER_SELECT ? IA_SELECT_LAYER : IA_START_LAYER;
 }
 
@@ -390,13 +395,50 @@ int input_binding(InputContext ctx, int action, int keyboard, int *layer, int *c
     return 0;
 }
 
+int input_default_binding(InputContext ctx, int action, int keyboard, int *layer, int *code) {
+    if (!valid_action(ctx, action)) return 0;
+    int l = LAYER_PLAIN, b = -1;
+    if (ctx == IC_DECK) {
+        if (action == IA_SELECT_LAYER) b = B_SELECT;
+        else if (action == IA_START_LAYER) b = B_START;
+        else {
+            int defaults[NLAYERS][B_COUNT];
+            deck_defaults(defaults);
+            for (int i = 0; i < NLAYERS && b < 0; i++)
+                for (int j = 0; j < B_COUNT; j++)
+                    if (defaults[i][j] == action) { l = i; b = j; break; }
+        }
+    } else if (ui_action(action)) {
+        l = (action - 1) / B_COUNT;
+        b = (action - 1) % B_COUNT;
+    } else if (action == IA_SELECT_LAYER && (ctx == IC_BROWSE || ctx == IC_EDITOR)) {
+        b = B_SELECT;
+    }
+    if (b < 0) return 0;
+    if (layer) *layer = l;
+    if (code) *code = keyboard ? LEGACY_KEYS[b] : b;
+    return 1;
+}
+
 /* Check whether the player can actually invoke a binding, including its
  * layer activator. Main handles those keys first, so a layered assignment
  * to its own activator does not count as a usable route. */
+static int available_input(InputContext ctx, int kb, int code) {
+    if (kb || ctx == IC_DECK || code != B_R3) return 1;
+    /* R3 is virtual and only selectable in Decks on the single-stick layout. */
+    const char *layout = getenv("OD2_STICK_LAYOUT");
+    return !layout || strcmp(layout, "single");
+}
+
 static int reachable_slot(InputContext ctx, int layer, int kb, int code) {
+    if (!available_input(ctx, kb, code)) return 0;
     if (layer == LAYER_PLAIN) return 1;
     int activator;
-    if (!input_binding(ctx, action_layer(layer), kb, NULL, &activator)) return 0;
+    if (!input_binding(ctx, action_layer(layer), kb, NULL, &activator) ||
+        !available_input(ctx, kb, activator)) return 0;
+    int a = kb ? input_legacy_button(activator) : activator;
+    int b = kb ? input_legacy_button(code) : code;
+    if ((a == B_SELECT && b == B_START) || (a == B_START && b == B_SELECT)) return 0;
     return code != activator &&
            !slot_has_action(ctx, LAYER_PLAIN, kb, code, IA_SELECT_LAYER) &&
            !slot_has_action(ctx, LAYER_PLAIN, kb, code, IA_START_LAYER);
@@ -429,6 +471,7 @@ static int has_route(InputContext ctx, int kb) {
                (reachable(ctx, P(B), kb) || reachable(ctx, P(R2), kb) || reachable(ctx, P(START), kb));
     case IC_MAPPING:
         return (reachable(ctx, P(UP), kb) || reachable(ctx, P(DOWN), kb)) &&
+               (reachable(ctx, P(LEFT), kb) || reachable(ctx, P(RIGHT), kb)) &&
                reachable(ctx, P(A), kb) && (reachable(ctx, P(B), kb) || reachable(ctx, P(START), kb));
     case IC_CREDITS:
         return reachable(ctx, P(A), kb) || reachable(ctx, P(B), kb) || reachable(ctx, P(START), kb);
@@ -755,6 +798,20 @@ static int name_index(const char *name, const char *const *names, int count) {
     return -1;
 }
 
+int input_axis_option(const char *name, int fallback) {
+    int i = name ? name_index(name, AXIS_NAMES, AXIS_COUNT) : -1;
+    return i >= 0 && g_axis[i] >= 0 ? g_axis[i] : fallback;
+}
+
+static int parse_int(const char *text, int *out) {
+    char *end;
+    errno = 0;
+    long val = strtol(text, &end, 10);
+    if (end == text || *end || errno == ERANGE || val < INT_MIN || val > INT_MAX) return 0;
+    *out = (int)val;
+    return 1;
+}
+
 static const char *input_action_key(InputContext ctx, int a, char key[32]) {
     if (!a) return "NONE";
     if (a >= IA_FOCUS) return EXTRA[a - IA_FOCUS].key;
@@ -796,6 +853,8 @@ void mapping_save(void) {
     }
     if (!g_default_select) fprintf(f, "dual select 0\n");
     if (!g_default_start) fprintf(f, "dual start 0\n");
+    for (int i = 0; i < AXIS_COUNT; i++)
+        if (g_axis[i] >= 0) fprintf(f, "axis %s %d\n", AXIS_NAMES[i], g_axis[i]);
     int defaults[IC_COUNT][NLAYERS][B_COUNT];
     menu_defaults(defaults);
     for (int c = IC_DECK; c < IC_COUNT; c++) {
@@ -842,7 +901,7 @@ void mapping_load(const char *data_dir) {
     char line[256];
     int start_saved = 0, have_legacy_pad = 0, keep_select = 1, keep_start = 1;
     while (fgets(line, sizeof line, f)) {
-        char w1[16], w2[16], w3[16], w4[32], w5[32]; int ch, num;
+        char w1[16], w2[16], w3[32], w4[32], w5[32]; int ch, num;
         if (sscanf(line, " %15s", w1) != 1 || w1[0] == '#') continue;
         if (!strcmp(w1, "start_layer_saved")) { start_saved = 1; continue; }
         if (!strcmp(w1, "pad") && sscanf(line, " %*s %15s %15s %31s", w2, w3, w4) == 3) {
@@ -851,16 +910,21 @@ void mapping_load(const char *data_dir) {
                 legacy[l][b] = a;
                 have_legacy_pad = 1;
             }
-        } else if (!strcmp(w1, "midi") && sscanf(line, " %*s %15s %d %d %31s", w2, &ch, &num, w4) == 4) {
-            int a = act_by_key(w4);
+        } else if (!strcmp(w1, "midi") && sscanf(line, " %*s %15s %31s %31s %31s", w2, w3, w4, w5) == 4) {
+            int a = act_by_key(w5);
             int type = !strcmp(w2, "note") ? 1 : !strcmp(w2, "cc") ? 2 : 0;
-            if (a && type && ch >= 1 && ch <= 16 && num >= 0 && num <= 127) {
+            if (a && type && parse_int(w3, &ch) && parse_int(w4, &num) &&
+                ch >= 1 && ch <= 16 && num >= 0 && num <= 127) {
                 g_midi_map[a].type = (uint8_t)type;
                 g_midi_map[a].ch = (uint8_t)(ch - 1); g_midi_map[a].num = (uint8_t)num;
             }
         } else if (!strcmp(w1, "dual") && sscanf(line, " %*s %15s %15s", w2, w3) == 2 && !strcmp(w3, "0")) {
             if (!strcmp(w2, "select")) keep_select = 0;
             else if (!strcmp(w2, "start")) keep_start = 0;
+        } else if (!strcmp(w1, "axis") && sscanf(line, " %*s %15s %31s", w2, w3) == 2) {
+            int i = name_index(w2, AXIS_NAMES, AXIS_COUNT), value;
+            if (i >= 0 && parse_int(w3, &value) && value >= 0 &&
+                value <= (!strcmp(w2, "deadzone") ? 99 : 1)) g_axis[i] = value;
         } else if ((!strcmp(w1, "bind") || !strcmp(w1, "key")) &&
                    sscanf(line, " %*s %15s %15s %31s %31s", w2, w3, w4, w5) == 4) {
             int c = name_index(w2, CONTEXTS, IC_COUNT), l = name_index(w3, LAYERS, NLAYERS);
@@ -871,12 +935,11 @@ void mapping_load(const char *data_dir) {
                 int b = btn_by_name(w4);
                 if (b >= 0) extended[c][l][b] = a;
             } else if (a) {
-                char *end;
-                long code = strtol(w4, &end, 10);
-                if (end == w4 || *end || code > INT_MAX || (code != -1 && (code <= 0 || !valid_key((int)code)))) continue;
-                int prev = code > 0 ? key_explicit(c, l, (int)code) : 0;
+                int code;
+                if (!parse_int(w4, &code) || (code != -1 && !valid_key(code))) continue;
+                int prev = code > 0 ? key_explicit(c, l, code) : 0;
                 if (prev && prev != a) g_key[c][prev] = (KeyBinding){ .code = -1 };
-                g_key[c][a] = (KeyBinding){ l, (int)code };
+                g_key[c][a] = (KeyBinding){ l, code };
             }
         }
     }
@@ -932,12 +995,33 @@ static int    g_mfd = -1;
 static char   g_mname[160];
 static double g_mscan;
 static int    g_learn = -1;
+static MidiBind g_pending_midi;
 static uint8_t g_st, g_d[2]; static int g_need, g_have, g_sysex;
 static uint8_t g_ccbtn[16][128];                      /* last CC value, for CC used as a button */
 
 const char *mapping_midi_device(void) { return g_mfd >= 0 ? g_mname : NULL; }
-void mapping_midi_learn(int act) { g_learn = act; }
+void mapping_midi_learn(int act) {
+    g_learn = act > 0 && act < NACT ? act : -1;
+    g_pending_midi = (MidiBind){0};
+}
 int  mapping_midi_learning(void) { return g_learn; }
+
+int mapping_midi_pending(MidiBind *binding) {
+    if (g_learn < 0 || !g_pending_midi.type) return 0;
+    if (binding) *binding = g_pending_midi;
+    return 1;
+}
+
+int mapping_midi_commit(void) {
+    MidiBind m;
+    if (!mapping_midi_pending(&m)) return 0;
+    for (int a = 1; a < NACT; a++)
+        if (g_midi_map[a].type == m.type && g_midi_map[a].ch == m.ch && g_midi_map[a].num == m.num)
+            g_midi_map[a] = (MidiBind){0};
+    g_midi_map[g_learn] = m;
+    mapping_midi_learn(-1);
+    return 1;
+}
 
 static void midi_open(void) {
     if (plat_midi_open(g_mname, sizeof g_mname)) {
@@ -951,13 +1035,8 @@ static void midi_open(void) {
 static void midi_message(int type, int ch, int num, int val) {
     /* type 1 note on, 0 note off, 2 CC */
     if (g_learn > 0 && (type == 1 || type == 2)) {
-        int t = type == 1 ? 1 : 2;
-        for (int a = 1; a < NACT; a++)
-            if (g_midi_map[a].type == t && g_midi_map[a].ch == ch && g_midi_map[a].num == num) memset(&g_midi_map[a], 0, sizeof g_midi_map[a]);
-        g_midi_map[g_learn].type = (uint8_t)t; g_midi_map[g_learn].ch = (uint8_t)ch; g_midi_map[g_learn].num = (uint8_t)num;
-        char b[48]; midi_bind_text(&g_midi_map[g_learn], b, sizeof b);
-        ui_toast("%s -> %s", b, action_name(g_learn));
-        g_learn = -1;
+        if (!g_pending_midi.type)
+            g_pending_midi = (MidiBind){ (uint8_t)type, (uint8_t)ch, (uint8_t)num };
         return;
     }
     int t = type == 2 ? 2 : 1;

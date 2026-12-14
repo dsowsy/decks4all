@@ -22,6 +22,7 @@ enum {
 int input_lookup(InputContext ctx, int layer, int keyboard, int code);
 /* The first effective binding. Layer and code may be NULL. */
 int input_binding(InputContext ctx, int action, int keyboard, int *layer, int *code);
+int input_default_binding(InputContext ctx, int action, int keyboard, int *layer, int *code);
 const char *input_action_name(InputContext ctx, int action);
 int input_action_at(InputContext ctx, int row);
 /* Assignment: 1 success, 0 invalid, -1 occupied (retry with replace=1). */
@@ -32,10 +33,15 @@ int input_legacy_button(SDL_Keycode key);
 unsigned input_revision(void);
 void input_reset(void);
 const char *input_label(int keyboard, int code);
+/* An optional mapping.conf axis setting; otherwise return the caller's default. */
+int input_axis_option(const char *name, int fallback);
 /* Deferred standalone action behind the default Deck START layer key. */
 int input_start_tap(int keyboard, int code);
 
 void mapping_action_press(int action);
 void mapping_action_release(int action);
+/* MIDI learn is provisional until the Mapping screen confirms the capture. */
+int mapping_midi_pending(MidiBind *binding);
+int mapping_midi_commit(void);
 
 #endif
