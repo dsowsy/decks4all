@@ -22,6 +22,8 @@
 DrawCount g_drawcount;                          /* make drawcount: see test/drawcount.h */
 #endif
 #include "plat.h"
+#include "input.h"
+#include "access_ui.h"
 #include "../third_party/stb_image_write.h"
 #include <math.h>
 #include <stdarg.h>
@@ -73,6 +75,25 @@ static SDL_Joystick *g_joy;
 static SDL_GameController *g_gc;          /* desktop: any standard gamepad, by position */
 static int g_desktop;                      /* not started by the PortMaster launcher */
 static int g_pad_native;                   /* raw joystick indices (ROCKNIX map / pad.conf) */
+int g_single_stick, g_stick_focus, g_fine_scrub; /* read by UI */
+static int g_stick_disabled, g_stick_swap;
+static float g_deadzone = 0.14f;
+static unsigned g_axis_revision;
+static int g_select_alone, g_select_screen, g_stick_neutral_required;
+int g_active_layer;
+static int g_test_clock;
+static Uint32 g_test_ms;
+static Uint32 input_ticks(void) { return g_test_clock ? g_test_ms : SDL_GetTicks(); }
+
+static void stick_config(void) {
+    g_single_stick = !strcmp(envs("OD2_STICK_LAYOUT", "dual"), "single");
+    g_stick_disabled = envi("OD2_STICK_DISABLED", !input_axis_option("enabled", 1));
+    g_stick_swap = envi("OD2_STICK_SWAP_AXES", input_axis_option("swap", 0));
+    g_inv[0] = envi("OD2_INVERT_LX", input_axis_option("invert_x", 0)) ? -1 : 1;
+    g_inv[1] = envi("OD2_INVERT_LY", input_axis_option("invert_y", 0)) ? -1 : 1;
+    g_deadzone = fmaxf(0.f, fminf(0.95f, envf("OD2_DEADZONE", input_axis_option("deadzone", 14) / 100.f)));
+    g_axis_revision = input_revision();
+}
 static int pad_native(void) {
     const char *p = getenv("OD2_PAD");
     if (p && !strcmp(p, "native")) return 1;
@@ -104,17 +125,25 @@ static void pad_config(void) {
 static float g_fake_axis[4]; static int g_fake_on;   /* test mode: stickAx= etc. */
 static float axis(int a) {
     float v;
-    if (g_fake_on) return g_fake_axis[a];
+    if (g_stick_disabled || (g_single_stick && a >= 2)) return 0;
+    if (g_stick_swap) a ^= 1;
+    if (g_fake_on) return a < 2 ? g_fake_axis[a] * g_inv[a] : g_fake_axis[a];
     if (g_gc) {
         static const SDL_GameControllerAxis ax[4] = { SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                       SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY };
         v = SDL_GameControllerGetAxis(g_gc, ax[a]) / 32767.f;
-    } else if (g_joy) v = SDL_JoystickGetAxis(g_joy, g_axis[a]) / 32767.f * g_inv[a];
+    } else if (g_joy) v = SDL_JoystickGetAxis(g_joy, g_axis[a]) / 32767.f;
     else return 0;
-    float dz = envf("OD2_DEADZONE", 0.14f), av = fabsf(v);
+    v *= g_inv[a];
+    float dz = g_deadzone, av = fabsf(v);
     if (av < dz) return 0;
     v = (v < 0 ? -1 : 1) * (av - dz) / (1 - dz);
     return v > 1 ? 1 : v < -1 ? -1 : v;
+}
+
+static int stick_centered(void) { return axis(0) == 0 && axis(1) == 0; }
+static int stick_screen(void) {
+    return g_ui.settings ? 3 : g_ed.open ? 2 : g_ui.browser ? 1 : 0;
 }
 
 /* ---- actions ------------------------------------------------------------- */
@@ -153,8 +182,8 @@ static void browser_resort_when_analysed(void) {
     was_done = done;
 }
 
-static void browser_press(int b) {
-    if (g_held[B_SELECT] && (b == B_UP || b == B_DOWN)) {
+static void browser_press(int b, int layer) {
+    if (layer == LAYER_SELECT && (b == B_UP || b == B_DOWN)) {
         browser_sort((g_set.sort + (b == B_DOWN ? 1 : NSORT - 1)) % NSORT);
         ui_toast("SORT: %s", SORT_NAMES[g_set.sort]);
         settings_save();
@@ -187,41 +216,7 @@ static void browser_press(int b) {
 
 /* ---- settings submenus ------------------------------------------------------- */
 static void mapping_menu_press(int b) {
-    char m[200];
-    int act = g_ui.sub_sel;                          /* row 0 = reset, row k = action k */
-    if (g_ui.map_wait) {
-        if (b == B_SELECT || b == B_START) return;    /* layer keys: START alone is assigned when let go */
-        g_ui.map_wait = 0;
-        mapping_assign_pad(act, g_held[B_SELECT] ? LAYER_SELECT : g_held[B_START] ? LAYER_START : LAYER_PLAIN, b, m, sizeof m);
-        if (m[0]) ui_toast("%s", m);
-        return;
-    }
-    if (mapping_midi_learning() > 0) { mapping_midi_learn(-1); ui_toast("MIDI learn cancelled"); return; }
-    switch (b) {
-    case B_UP:   g_ui.sub_sel = (g_ui.sub_sel + NACT - 1) % NACT; g_ui.map_confirm = 0; break;
-    case B_DOWN: g_ui.sub_sel = (g_ui.sub_sel + 1) % NACT; g_ui.map_confirm = 0; break;
-    case B_L1:   g_ui.sub_sel = g_ui.sub_sel - 8 < 0 ? 0 : g_ui.sub_sel - 8; g_ui.map_confirm = 0; break;
-    case B_R1:   g_ui.sub_sel = g_ui.sub_sel + 8 >= NACT ? NACT - 1 : g_ui.sub_sel + 8; g_ui.map_confirm = 0; break;
-    case B_A:
-        if (act == 0) {
-            if (!g_ui.map_confirm) { g_ui.map_confirm = 1; ui_toast("Press A again to restore the default mapping"); break; }
-            mapping_defaults(); g_ui.map_confirm = 0; ui_toast("DEFAULT MAPPING RESTORED");
-        } else if (action_continuous(act)) ui_toast("For a MIDI fader / knob: press X, then move it");
-        else { g_ui.map_wait = 1; g_ui.map_wait_until = SDL_GetTicks() + 6000; }
-        break;
-    case B_X:
-        if (act == 0) break;
-        if (!mapping_midi_device()) { ui_toast("No MIDI device -- plug one in over USB (OTG)"); break; }
-        mapping_midi_learn(act);
-        break;
-    case B_Y:
-        if (act == 0) break;
-        mapping_clear(act, m, sizeof m); ui_toast("%s", m[0] ? m : "CLEARED");
-        break;
-    case B_B: case B_START:
-        g_ui.sub = 0; g_ui.map_wait = 0; mapping_midi_learn(-1); mapping_save();
-        break;
-    }
+    ui_mapping_press(b);
 }
 
 static void audio_menu_press(int b) {
@@ -276,7 +271,7 @@ static void rows_menu_press(int b, int n, void (*change)(int, int)) {
 static void settings_press(int b) {
     if (g_ui.sub == 1) { mapping_menu_press(b); return; }
     if (g_ui.sub == 5) { rows_menu_press(b, NSTEMROWS, stem_row_change); return; }
-    if (g_ui.sub == 6) { rows_menu_press(b, NLAYOUTROWS, layout_row_change); return; }
+    if (g_ui.sub == 6) { rows_menu_press(b, NLAYOUTROWS + ACCESS_LAYOUT_ROWS, layout_row_change); return; }
     if (g_ui.sub == 2) { audio_menu_press(b); return; }
     if (g_ui.sub == 4) { gain_menu_press(b); return; }
     if (g_ui.sub == 3) {                               /* credits: scroll, back */
@@ -286,10 +281,13 @@ static void settings_press(int b) {
         return;
     }
     switch (b) {
-    case B_UP:    g_ui.set_sel = (g_ui.set_sel + NSETTINGS - 1) % NSETTINGS; break;
-    case B_DOWN:  g_ui.set_sel = (g_ui.set_sel + 1) % NSETTINGS; break;
+    case B_UP:    g_ui.set_sel = (g_ui.set_sel + ui_settings_rows() - 1) % ui_settings_rows(); break;
+    case B_DOWN:  g_ui.set_sel = (g_ui.set_sel + 1) % ui_settings_rows(); break;
     case B_LEFT:  settings_change(g_ui.set_sel, -1); break;
-    case B_RIGHT: case B_A: settings_change(g_ui.set_sel, +1); break;
+    case B_RIGHT: case B_A:
+        if (g_ui.set_sel == NSETTINGS) { settings_save(); g_quit = 1; }
+        else settings_change(g_ui.set_sel, +1);
+        break;
     case B_B: case B_R2: case B_START: settings_close(); break;
     }
 }
@@ -303,8 +301,8 @@ static void editor_bpm_step(double d) {
     editor_bpm_set(round((b + d) * 1000) / 1000);
 }
 
-static void editor_press(int b) {
-    if (g_held[B_SELECT]) {
+static void editor_press(int b, int layer) {
+    if (layer == LAYER_SELECT) {
         Track *t = g_ed.t;
         int grid = t && atomic_load(&t->analysed) == 1 && t->bpm > 0;
         switch (b) {
@@ -343,8 +341,8 @@ static void editor_press(int b) {
 
 /* held buttons repeat, getting faster; sticks scrub */
 static void editor_continuous(float dt, const float *st) {
-    Uint32 now = SDL_GetTicks();
-    if (!g_held[B_SELECT]) {
+    Uint32 now = input_ticks();
+    if (g_active_layer != LAYER_SELECT) {
         for (int b = B_LEFT; b <= B_RIGHT; b++)
             if (g_held[b] && now - g_down_at[b] > 300 && now - g_repeat_at[b] > 40) {
                 g_repeat_at[b] = now;
@@ -382,7 +380,8 @@ static void editor_continuous(float dt, const float *st) {
                 g_repeat_at[jb[i]] = now; editor_seek_beats(jn[i]);
             }
     }
-    float x = st[0], fx = st[2];
+    float x = g_single_stick && g_fine_scrub ? 0 : st[0];
+    float fx = g_single_stick ? (g_fine_scrub ? st[0] : 0) : st[2];
     if (x != 0 || fx != 0) editor_seek(editor_pos() + (x * fabsf(x) * 6.0 + fx * fabsf(fx) * 0.25) * dt);
 }
 
@@ -394,71 +393,263 @@ static void editor_continuous(float dt, const float *st) {
  * layer's tempo / volume and the jog do not jump in. */
 static int g_stick_used[2];
 static float reach_scale(int a, float v);
+
+static void fx_lock_toggle(int k, int dir, float amount) {
+    const char *nm = dir ? "DOWN" : "UP";
+    if (g_ui.fx_lock[k][dir]) {
+        g_ui.fx_lock[k][dir] = 0;
+        ui_toast("DECK %c  %s FX UNLOCKED", 'A' + k, nm);
+    } else {
+        g_ui.fx_lock[k][dir] = 1;
+        g_ui.fx_lock_val[k][dir] = amount;
+        ui_toast("DECK %c  %s FX LOCKED", 'A' + k, nm);
+    }
+}
+
+static void backspin(int k) {
+    Deck *d = &g_eng.deck[k];
+    if (d->playing && d->track) {
+        atomic_fetch_add(&d->spin_req, 1);
+        ui_toast("DECK %c  BACKSPIN", 'A' + k);
+    }
+}
+
 static void select_gestures(void) {
+    if (g_stick_neutral_required) return;
     for (int k = 0; k < 2; k++) {
-        float x = axis(k * 2), y = axis(k * 2 + 1);
-        Deck *d = &g_eng.deck[k];
+        if (g_single_stick && k != g_stick_focus) continue;
+        int ax = g_single_stick ? 0 : k * 2;
+        float x = axis(ax), y = axis(ax + 1);
         if (fabsf(y) > fabsf(x) && fabsf(y) >= 0.25f) {     /* each direction locks on its own */
-            float s = -reach_scale(k * 2 + 1, y);
-            int dir = s > 0 ? 0 : 1;
-            const char *nm = dir ? "DOWN" : "UP";
-            if (g_ui.fx_lock[k][dir]) { g_ui.fx_lock[k][dir] = 0; ui_toast("DECK %c  %s FX UNLOCKED", 'A' + k, nm); }
-            else {
-                g_ui.fx_lock[k][dir] = 1; g_ui.fx_lock_val[k][dir] = fabsf(s);
-                ui_toast("DECK %c  %s FX LOCKED  (stick %s + SELECT to unlock)", 'A' + k, nm, dir ? "down" : "up");
+            float s = -reach_scale(ax + 1, y);
+            fx_lock_toggle(k, s < 0, fabsf(s));
+            g_stick_used[k] = 1;
+        } else if (fabsf(reach_scale(ax, x)) >= 0.75f) {
+            backspin(k);
+            g_stick_used[k] = 1;
+        }
+    }
+}
+
+/* Keep the resolved action with the physical press. Layer changes, focus and
+ * binding edits cannot redirect its release or its held behavior. */
+typedef struct {
+    int used, keyboard, code, action, layer_key, deferred, semantic_btn, deck;
+    Uint32 at;
+} HeldInput;
+static HeldInput g_inputs[64];
+static int g_layer_latched, g_start_used;
+static float g_digital_fx[2];
+static float g_jog_pulse[2];
+static Uint32 g_jog_until[2];
+
+static InputContext input_context(void) {
+    static const InputContext menus[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT };
+    if (g_ui.settings) return menus[g_ui.sub >= 0 && g_ui.sub < 7 ? g_ui.sub : 0];
+    return g_ed.open ? IC_EDITOR : g_ui.browser ? IC_BROWSE : IC_DECK;
+}
+
+static void clear_inputs(void) {
+    for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+        HeldInput *p = &g_inputs[i];
+        if (p->used && p->action > 0 && p->action < NACT) mapping_action_release(p->action);
+        p->action = p->deferred = p->layer_key = 0;
+        p->semantic_btn = -1;
+    }
+    memset(g_held, 0, sizeof g_held);
+    g_jog_pulse[0] = g_jog_pulse[1] = 0;
+    g_active_layer = g_layer_latched = g_select_alone = 0;
+    g_stick_neutral_required = 1;
+}
+
+static void input_context_change(InputContext before) {
+    InputContext after = input_context();
+    if (before == after) return;
+    clear_inputs();
+    if (after == IC_MAPPING) ui_mapping_open();
+}
+
+static void cancel_inputs(void) {
+    clear_inputs();
+    memset(g_inputs, 0, sizeof g_inputs);
+    ui_mapping_cancel_capture();
+}
+
+static void layer_update(void) {
+    g_active_layer = g_layer_latched;
+    if (g_access_layer_mode) return;
+    for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+        if (g_inputs[i].layer_key == LAYER_SELECT) { g_active_layer = LAYER_SELECT; break; }
+        if (g_inputs[i].layer_key == LAYER_START) g_active_layer = LAYER_START;
+    }
+}
+
+static void focus_switch(void) {
+    g_stick_focus ^= 1;
+    if (!stick_centered()) g_stick_neutral_required = 1;
+}
+
+static void perform_input(InputContext ctx, int a) {
+    Deck *d = &g_eng.deck[g_stick_focus];
+    switch (a) {
+    case IA_FOCUS: focus_switch(); return;
+    case IA_SCRUB:
+        g_fine_scrub ^= 1;
+        if (!stick_centered()) g_stick_neutral_required = 1;
+        return;
+    case IA_QUIT: if (g_ui.settings) { mapping_save(); settings_save(); } g_quit = 1; return;
+    case IA_JOG_LEFT: case IA_JOG_RIGHT:
+        g_jog_pulse[g_stick_focus] = a == IA_JOG_LEFT ? -.45f : .45f;
+        g_jog_until[g_stick_focus] = input_ticks() + 80;
+        return;
+    case IA_TEMPO_DOWN: case IA_TEMPO_UP: deck_tempo_nudge(d, a == IA_TEMPO_UP ? .001 : -.001); return;
+    case IA_VOL_DOWN: case IA_VOL_UP: d->volume = fmaxf(0, fminf(1, d->volume + (a == IA_VOL_UP ? .05f : -.05f))); return;
+    case IA_FX_DOWN: case IA_FX_UP:
+        g_digital_fx[g_stick_focus] = fmaxf(-1, fminf(1, g_digital_fx[g_stick_focus] + (a == IA_FX_UP ? .1f : -.1f)));
+        if (fabsf(g_digital_fx[g_stick_focus]) < .001f) g_digital_fx[g_stick_focus] = 0;
+        return;
+    case IA_FX_LOCK_UP: case IA_FX_LOCK_DOWN: {
+        int dir = a == IA_FX_LOCK_DOWN;
+        fx_lock_toggle(g_stick_focus, dir, d->fx_amt[dir] > .01f ? d->fx_amt[dir] : 1.f);
+        return;
+    }
+    case IA_BACKSPIN: backspin(g_stick_focus); return;
+    case IA_SEEK_BACK: case IA_SEEK_FWD:
+        if (ctx == IC_EDITOR) editor_seek(editor_pos() + (a == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .025 : .5));
+        return;
+    }
+    if (ctx == IC_DECK) {
+        if (a > 0 && a < NACT) mapping_action_press(a);
+    } else if (a >= IA_UI(LAYER_PLAIN, 0) && a <= IA_UI(NLAYERS - 1, B_COUNT - 1)) {
+        int b = (a - 1) % B_COUNT, l = (a - 1) / B_COUNT;
+        if (ctx == IC_BROWSE) browser_press(b, l);
+        else if (ctx == IC_EDITOR) editor_press(b, l);
+        else settings_press(b);
+    }
+}
+
+static int emergency_key(int keyboard, int code) {
+    return keyboard ? input_legacy_button(code) : code;
+}
+
+static void input_event(int keyboard, int code, int down) {
+    HeldInput *p = NULL, *free_slot = NULL;
+    int held_select = 0, held_start = 0, other = 0, key = emergency_key(keyboard, code);
+    InputContext ctx = input_context();
+    g_last_input = now_seconds();
+    if (down) g_ui.kb_hints = keyboard;
+    if (keyboard && code == SDLK_ESCAPE) {
+        if (down) {
+            if (ctx == IC_MAPPING && ui_mapping_capturing()) ui_mapping_cancel_capture();
+            else perform_input(ctx, IA_QUIT);
+        }
+        return;
+    }
+    for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+        HeldInput *q = &g_inputs[i];
+        if (!q->used) { if (!free_slot) free_slot = q; continue; }
+        if (q->keyboard == keyboard && q->code == code) p = q;
+        else {
+            other = 1;
+            int k = emergency_key(q->keyboard, q->code);
+            held_select |= k == B_SELECT; held_start |= k == B_START;
+        }
+    }
+    if (!down) {
+        if (!p) return;
+        HeldInput old = *p;
+        p->used = p->layer_key = 0;
+        if (old.semantic_btn >= 0) {
+            g_held[old.semantic_btn] = 0;
+            for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+                if (g_inputs[i].used && g_inputs[i].semantic_btn == old.semantic_btn) g_held[old.semantic_btn] = 1;
+        }
+        if (old.action > 0 && old.action < NACT && ctx == IC_DECK) {
+            int still_held = 0;
+            for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+                still_held |= g_inputs[i].used && g_inputs[i].action == old.action;
+            if (!still_held) mapping_action_release(old.action);
+        }
+        if (old.layer_key == LAYER_SELECT && !g_access_layer_mode) {
+            if (g_select_alone && g_select_screen == stick_screen() && stick_centered()) {
+                if (ctx == IC_DECK) focus_switch();
+                else if (ctx == IC_EDITOR) g_fine_scrub ^= 1;
             }
-            g_stick_used[k] = 1;
-        } else if (fabsf(reach_scale(k * 2, x)) >= 0.75f) {
-            if (d->playing && d->track) { atomic_fetch_add(&d->spin_req, 1); ui_toast("DECK %c  BACKSPIN", 'A' + k); }
-            g_stick_used[k] = 1;
+            g_select_alone = 0;
         }
-    }
-}
-
-/* START is a layer key on the deck screen: buttons pressed while it is held
- * use the START layer (stems by default); START's own action (BROWSE) runs
- * when it is let go without another button. In the mapping menu, START let
- * go alone (while waiting for a button) assigns START itself. */
-static int g_start_armed, g_start_used, g_start_map;
-
-static void press(int b) {
-    Deck *A = &g_eng.deck[0], *B = &g_eng.deck[1];
-    g_last_input = now_seconds();
-    g_held[b] = 1; g_down_at[b] = g_repeat_at[b] = SDL_GetTicks();
-    if (b == B_START && !g_held[B_SELECT] && g_ui.settings && g_ui.sub == 1 && g_ui.map_wait) { g_start_map = 1; return; }
-    if (b != B_START && b != B_SELECT) g_start_map = 0;
-    if (b == B_SELECT) { if (!g_ui.settings && !g_ed.open && !g_ui.browser) select_gestures(); return; }
-    if (g_held[B_SELECT] && b == B_START) { if (g_ui.settings) settings_save(); g_quit = 1; return; }
-    if (g_ui.settings) { settings_press(b); return; }
-    if (g_ed.open) { editor_press(b); return; }
-    if (g_ui.browser) { browser_press(b); return; }
-    /* the deck screen: whatever the mapping says (the default is the original layout) */
-    if (b == B_START && !g_held[B_SELECT]) { g_start_armed = 1; g_start_used = 0; return; }
-    int layer = g_held[B_SELECT] ? LAYER_SELECT : g_held[B_START] && g_start_armed ? LAYER_START : LAYER_PLAIN;
-    if (layer == LAYER_START) g_start_used = 1;
-    mapping_pad_press(b, layer);
-    (void)A; (void)B;
-}
-
-static void release(int b) {
-    g_last_input = now_seconds();
-    g_held[b] = 0;
-    if (b == B_START && g_start_map) {                 /* mapping menu: START alone */
-        g_start_map = 0;
-        if (g_ui.settings && g_ui.sub == 1 && g_ui.map_wait) {
-            char m[200]; g_ui.map_wait = 0;
-            mapping_assign_pad(g_ui.sub_sel, LAYER_PLAIN, B_START, m, sizeof m);
-            if (m[0]) ui_toast("%s", m);
+        layer_update();
+        if (old.deferred && !g_start_used && ctx == IC_DECK) {
+            perform_input(ctx, old.deferred);
+            if (old.deferred < NACT) mapping_action_release(old.deferred);
         }
+        input_context_change(ctx);
         return;
     }
-    if (b == B_START && g_start_armed) {               /* START tapped alone: its own action */
-        g_start_armed = 0;
-        if (!g_start_used && !g_ui.settings && !g_ed.open && !g_ui.browser) { mapping_pad_press(B_START, LAYER_PLAIN); mapping_pad_release(B_START); }
+    if (p || !free_slot) return;
+    p = free_slot;
+    *p = (HeldInput){ .used = 1, .keyboard = keyboard, .code = code, .semantic_btn = -1,
+                      .deck = g_stick_focus, .at = input_ticks() };
+    if ((key == B_START && held_select) || (key == B_SELECT && held_start)) {
+        perform_input(ctx, IA_QUIT);
         return;
     }
-    mapping_pad_release(b);
+    if (ctx == IC_MAPPING && ui_mapping_capture(keyboard, code)) return;
+    if (ctx == IC_MAPPING && keyboard && ui_mapping_capturing() && code == SDLK_RETURN) {
+        ui_mapping_press(B_A);
+        return;
+    }
+    int b = code;
+    if (!keyboard && g_single_stick && b == B_L3 && ctx == IC_DECK && g_stick_focus) b = B_R3;
+    int a = input_lookup(ctx, g_active_layer, keyboard, b);
+    int plain = input_lookup(ctx, LAYER_PLAIN, keyboard, b);
+    if (plain == IA_SELECT_LAYER || plain == IA_START_LAYER) a = plain;
+    int start_tap = ctx == IC_DECK && (!g_active_layer || a == IA_START_LAYER) ? input_start_tap(keyboard, b) : 0;
+    if (start_tap && !g_access_layer_mode) a = IA_START_LAYER;
+    if (start_tap && g_access_layer_mode) a = start_tap;
+    if (a == IA_START_LAYER || a == IA_SELECT_LAYER) {
+        int layer = a == IA_SELECT_LAYER ? LAYER_SELECT : LAYER_START;
+        if (g_access_layer_mode) {
+            g_layer_latched = g_layer_latched == layer ? LAYER_PLAIN : layer;
+            g_select_alone = 0;
+        } else {
+            p->layer_key = layer;
+            if (layer == LAYER_START) {
+                p->deferred = start_tap;
+                g_start_used = 0;
+            } else {
+                g_start_used = 1;
+                g_select_screen = stick_screen();
+                g_select_alone = g_single_stick && !other && (ctx == IC_DECK || ctx == IC_EDITOR) &&
+                                 stick_centered() && !input_binding(ctx, ctx == IC_DECK ? IA_FOCUS : IA_SCRUB, keyboard, NULL, NULL);
+                if (ctx == IC_DECK) select_gestures();
+            }
+        }
+        layer_update();
+        return;
+    }
+    g_select_alone = 0;
+    g_start_used = 1;
+    if (!a) return;
+    if (g_access_layer_mode == ACCESS_LAYER_ONESHOT && g_layer_latched) {
+        g_layer_latched = 0;
+        layer_update();
+    }
+    if (ctx != IC_DECK && a >= IA_UI(LAYER_PLAIN, 0) && a <= IA_UI(LAYER_PLAIN, B_COUNT - 1)) {
+        int n = (a - 1) % B_COUNT;
+        p->semantic_btn = n;
+        g_held[n] = 1; g_down_at[n] = g_repeat_at[n] = p->at;
+    }
+    p->action = a;
+    int cue_already_held = 0;
+    if (ctx == IC_DECK && (a == ACT_A_CUE || a == ACT_B_CUE))
+        for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+            cue_already_held |= &g_inputs[i] != p && g_inputs[i].used && g_inputs[i].action == a;
+    if (!cue_already_held) perform_input(ctx, a);
+    input_context_change(ctx);
 }
+
+static void press(int b) { input_event(0, b, 1); }
+static void release(int b) { input_event(0, b, 0); }
 
 /* Handheld sticks rarely reach full scale (the R36 Ultra tops out near 80 %).
  * The FX amount is scaled by the furthest the stick has been seen to go, so
@@ -473,12 +664,33 @@ static float reach_scale(int a, float v) {
 
 /* continuous controls, every frame */
 static void continuous(float dt) {
-    Uint32 now = SDL_GetTicks();
+    Uint32 now = input_ticks();
+    if (g_axis_revision != input_revision()) stick_config();
     float st[4] = { axis(0), axis(1), axis(2), axis(3) };
     if (st[0] != 0 || st[1] != 0 || st[2] != 0 || st[3] != 0) g_last_input = now_seconds();
+    if (g_single_stick) {
+        static int screen = -1;
+        int current = stick_screen();
+        if (st[0] != 0 || st[1] != 0) {
+            g_select_alone = 0;
+            if (screen >= 0 && current != screen) g_stick_neutral_required = 1;
+        } else {
+            g_stick_neutral_required = 0;
+            g_stick_used[0] = g_stick_used[1] = 0;
+        }
+        screen = current;
+        if (g_stick_neutral_required) st[0] = st[1] = 0;
+    } else if (g_stick_neutral_required) {
+        if (st[0] == 0 && st[1] == 0 && st[2] == 0 && st[3] == 0) g_stick_neutral_required = 0;
+        else memset(st, 0, sizeof st);
+    }
     for (int k = 0; k < 2; k++) {
         Deck *d = &g_eng.deck[k];
         float x = st[k * 2], y = st[k * 2 + 1];
+        if (g_single_stick && stick_screen() == 0) {
+            x = k == g_stick_focus ? st[0] : 0;
+            y = k == g_stick_focus ? st[1] : 0;
+        }
         float ftarget = 0;                             /* stick FX: + up effect, - down effect */
         if (g_stick_used[k]) {                         /* a gesture was made: wait for the centre */
             if (fabsf(x) < 0.15f && fabsf(y) < 0.15f) g_stick_used[k] = 0;
@@ -492,14 +704,22 @@ static void continuous(float dt) {
                 while (acc >= 1) { g_ui.sel++; acc -= 1; }
                 while (acc <= -1) { g_ui.sel--; acc += 1; }
             }
-        } else if (g_held[B_SELECT]) {
+        } else if (g_active_layer == LAYER_SELECT) {
             d->jog = 0;
             if (x != 0) deck_tempo_nudge(d, 0.04 * (d->range / 0.16) * x * x * x * dt);
             if (y != 0) { d->volume -= y * 0.9f * dt; if (d->volume < 0) d->volume = 0; if (d->volume > 1) d->volume = 1; }
         } else {
             if (fabsf(x) >= fabsf(y)) { d->jog = x; }
-            else { d->jog = 0; ftarget = -reach_scale(k * 2 + 1, y); }
-            if (ftarget == 0) ftarget = g_midi_fx[k];          /* a MIDI FX knob, when the stick rests */
+            else { d->jog = 0; ftarget = -reach_scale(g_single_stick ? 1 : k * 2 + 1, y); }
+            if (ftarget == 0) ftarget = g_digital_fx[k] != 0 ? g_digital_fx[k] : g_midi_fx[k];
+        }
+        if (!stick_screen() && g_jog_pulse[k] && !SDL_TICKS_PASSED(now, g_jog_until[k]))
+            d->jog = g_jog_pulse[k];
+        if (!stick_screen()) for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+            HeldInput *p = &g_inputs[i];
+            if (!p->used || p->deck != k) continue;
+            if (p->action == IA_JOG_LEFT) d->jog = -.45f;
+            if (p->action == IA_JOG_RIGHT) d->jog = .45f;
         }
         /* the two effects are independent: a locked one holds (everywhere), the
          * other still follows the stick */
@@ -515,43 +735,51 @@ static void continuous(float dt) {
         float v = d->vu; d->vu = 0;
         g_ui.vu[k] = fmaxf(v, g_ui.vu[k] * powf(0.05f, dt));
     }
-    if (g_ed.open && !g_ui.settings) editor_continuous(dt, st);
+    if (g_ed.open && !g_ui.settings) {
+        editor_continuous(dt, st);
+        for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+            HeldInput *p = &g_inputs[i];
+            if (p->used && (p->action == IA_SEEK_BACK || p->action == IA_SEEK_FWD) && now - p->at > 300)
+                editor_seek(editor_pos() + (p->action == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .25 : 6) * dt);
+        }
+    }
     else if (g_ui.settings && g_ui.sub) {
-        if (g_ui.map_wait && SDL_GetTicks() > g_ui.map_wait_until) { g_ui.map_wait = 0; ui_toast("No button pressed -- nothing changed"); }
-        if (!g_ui.map_wait && mapping_midi_learning() <= 0)
+        if (!ui_mapping_capturing() && mapping_midi_learning() <= 0 && g_access_repeat != ACCESS_REPEAT_OFF)
             for (int b = B_UP; b <= B_RIGHT; b++)
-                if (g_held[b] && now - g_down_at[b] > 350 && now - g_repeat_at[b] > 90) {
+                if (g_held[b] && now - g_down_at[b] > (g_access_repeat ? 600u : 350u) && now - g_repeat_at[b] > (g_access_repeat ? 220u : 90u)) {
                     g_repeat_at[b] = now;
-                    int n = g_ui.sub == 1 ? NACT : g_ui.sub == 4 ? NGAINROWS : g_ui.sub == 5 ? NSTEMROWS : g_ui.sub == 6 ? NLAYOUTROWS : NAUDIO;
+                    if (g_ui.sub == 1) { ui_mapping_press(b); continue; }
+                    int n = g_ui.sub == 4 ? NGAINROWS : g_ui.sub == 5 ? NSTEMROWS : g_ui.sub == 6 ? NLAYOUTROWS + ACCESS_LAYOUT_ROWS : NAUDIO;
                     if (g_ui.sub == 3) { if (b <= B_DOWN) settings_press(b); continue; }
                     if (b <= B_DOWN) g_ui.sub_sel = (g_ui.sub_sel + (b == B_UP ? n - 1 : 1)) % n;
                     else if (g_ui.sub == 2 && (g_ui.sub_sel == 5 || g_ui.sub_sel == 6)) audio_row_change(g_ui.sub_sel, b == B_LEFT ? -1 : 1);
                     else if (g_ui.sub == 4) gain_row_change(g_ui.sub_sel, b == B_LEFT ? -1 : 1);
                 }
     } else if (g_ui.settings) {
-        for (int b = B_UP; b <= B_RIGHT; b++)
-            if (g_held[b] && now - g_down_at[b] > 350 && now - g_repeat_at[b] > 120) {
+        for (int b = B_UP; g_access_repeat != ACCESS_REPEAT_OFF && b <= B_RIGHT; b++)
+            if (g_held[b] && now - g_down_at[b] > (g_access_repeat ? 600u : 350u) && now - g_repeat_at[b] > (g_access_repeat ? 240u : 120u)) {
                 g_repeat_at[b] = now;
-                if (b <= B_DOWN) g_ui.set_sel = (g_ui.set_sel + (b == B_UP ? NSETTINGS - 1 : 1)) % NSETTINGS;
-                else settings_change(g_ui.set_sel, b == B_LEFT ? -1 : 1);
+                if (b <= B_DOWN) g_ui.set_sel = (g_ui.set_sel + (b == B_UP ? ui_settings_rows() - 1 : 1)) % ui_settings_rows();
+                else if (g_ui.set_sel < NSETTINGS) settings_change(g_ui.set_sel, b == B_LEFT ? -1 : 1);
             }
     } else if (g_ui.browser) {
-        for (int b = B_UP; b <= B_DOWN; b++)
-            if (g_held[b] && !g_held[B_SELECT] && now - g_down_at[b] > 300 && now - g_repeat_at[b] > 55) {
+        for (int b = B_UP; g_access_repeat != ACCESS_REPEAT_OFF && b <= B_DOWN; b++)
+            if (g_held[b] && g_active_layer != LAYER_SELECT && now - g_down_at[b] > (g_access_repeat ? 550u : 300u) && now - g_repeat_at[b] > (g_access_repeat ? 180u : 55u)) {
                 g_repeat_at[b] = now; g_ui.sel += b == B_UP ? -1 : 1;
             }
         if (g_ui.sel < 0) g_ui.sel = 0;
         if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
     } else {
-        for (int b = 0; b < B_COUNT; b++) {           /* crossfader buttons slide while held */
-            if (!g_held[b] || now - g_down_at[b] <= 180) continue;
-            int a = mapping_held_action(b);
+        for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+            HeldInput *p = &g_inputs[i];                /* crossfader buttons slide while held */
+            if (!p->used || now - p->at <= 180) continue;
+            int a = p->action;
             if (a == ACT_XF_LEFT)  { g_eng.xfade -= 1.2f * dt; if (g_eng.xfade < 0) g_eng.xfade = 0; }
             if (a == ACT_XF_RIGHT) { g_eng.xfade += 1.2f * dt; if (g_eng.xfade > 1) g_eng.xfade = 1; }
         }
     }
-    g_ui.select_held = g_held[B_SELECT];
-    g_ui.start_held = g_held[B_START] && g_start_armed && !g_held[B_SELECT];
+    g_ui.select_held = g_active_layer == LAYER_SELECT;
+    g_ui.start_held = g_active_layer == LAYER_START;
 }
 
 /* once analysis is known, park a freshly loaded deck on its auto cue */
@@ -717,6 +945,7 @@ static void run_cmd(const char *c) {
     else if (IS("kbhints")) g_ui.kb_hints = (int)v;
     else if (IS("stickAx") || IS("stickAy") || IS("stickBx") || IS("stickBy")) {
         g_fake_on = 1; g_fake_axis[(c[5] == 'B') * 2 + (c[6] == 'y')] = (float)v;
+        if (g_single_stick && !stick_centered()) g_select_alone = 0;
     }
     else if (IS("map")) {                              /* map=LAYER*100+BUTTON*... test helper: see docs */
         int layer = (int)v / 10000, b = ((int)v / 100) % 100, a = (int)v % 100;
@@ -747,6 +976,11 @@ static void run_cmd(const char *c) {
     else if (IS("state")) od2_log("state: A play %d keylock %d hpf %d sync %d loop %d | B play %d keylock %d sync %d | xfade %.2f zoom %g quant %d | browser %d",
                                   g_eng.deck[0].playing, g_eng.deck[0].keylock, g_eng.deck[0].hpf_lock, g_eng.deck[0].sync, g_eng.deck[0].loop_on,
                                   g_eng.deck[1].playing, g_eng.deck[1].keylock, g_eng.deck[1].sync, g_eng.xfade, g_ui.zoom, g_eng.quantize, g_ui.browser);
+    else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d tracks %d/%d quit %d",
+                                      input_context(), g_active_layer, 'A' + g_stick_focus, g_fine_scrub ? "fine" : "coarse",
+                                      g_eng.deck[0].jog, g_eng.deck[1].jog, g_eng.deck[0].tempo, g_eng.deck[1].tempo,
+                                      g_eng.deck[0].volume, g_eng.deck[1].volume, g_ui.sel,
+                                      !!g_eng.deck[0].track, !!g_eng.deck[1].track, g_quit);
     else if (IS("range")) { g_set.range_pct = (int)v; for (int k = 0; k < 2; k++) g_eng.deck[k].range = v / 100.0; }
     else if (IS("skin")) { ui_legacy_skin((int)v, &g_set.skin, &g_set.palette); ui_apply_look(); }   /* 1.1 numbers */
     else if (IS("look")) { g_set.skin = (int)v; ui_apply_look(); }
@@ -792,6 +1026,10 @@ static void run_cmd(const char *c) {
         const char *nm = strchr(c, '=') + 1;
         for (int i = 0; i < B_COUNT; i++) if (!strcmp(BNAME[i], nm)) { if (c[0] == 'p') press(i); else release(i); }
     }
+    else if (!strncmp(c, "keydown=", 8) || !strncmp(c, "keyup=", 6)) {
+        SDL_Keycode key = SDL_GetKeyFromName(strchr(c, '=') + 1);
+        if (key != SDLK_UNKNOWN) input_event(1, key, c[3] == 'd');
+    }
     const char *m = deck_message(); if (m) { od2_log("msg: %s", m); ui_toast("%s", m); }
 }
 
@@ -832,6 +1070,7 @@ static void played_update(float dt) {
 
 static int run_test(void) {
     SDL_Init(0);
+    g_test_clock = 1;
     { int w = 720, h = 720; env_res(&w, &h); screen_pick(w, h); }
     setup_paths(NULL);
     engine_open(envi("OD2_RATE", 44100), 512, 1);
@@ -843,6 +1082,7 @@ static int run_test(void) {
     if (getenv("OD2_BACKDROP")) g_set.backdrop = envi("OD2_BACKDROP", 0);
     ui_apply_look();
     mapping_load(g_data);
+    stick_config();
     library_setup();
     library_open(g_music, g_cache, g_eng.rate);
     if (envi("OD2_WAIT_LIBRARY", 0)) while (!atomic_load(&g_lib.done)) SDL_Delay(50);
@@ -879,7 +1119,12 @@ static int run_test(void) {
     float buf[512 * 2]; int16_t s16[512 * 2];
     double t = 0, next_log = 0; int ci = 0; long frames_out = 0; int silent_blocks = 0, playing_blocks = 0;
     while (t < dur) {
-        while (ci < nc && cmds[ci].t <= t) run_cmd(cmds[ci++].c);
+        g_test_ms = (Uint32)(t * 1000);
+        while (ci < nc && cmds[ci].t <= t) {
+            InputContext before = input_context();
+            run_cmd(cmds[ci++].c);
+            input_context_change(before);
+        }
         editor_poll();
         mapping_midi_poll();
         static int was_playing[2];
@@ -904,7 +1149,7 @@ static int run_test(void) {
         }
         frames_out += 512;
         t += 512.0 / g_eng.rate;
-        if (g_fake_on) continuous((float)(512.0 / g_eng.rate));   /* stick tests: run the stick handling */
+        if (g_fake_on || envi("OD2_TEST_INPUT", 0)) continuous((float)(512.0 / g_eng.rate));
         played_update((float)(512.0 / g_eng.rate));
         if (t >= next_log) {
             next_log += 1;
@@ -988,6 +1233,8 @@ int main(int argc, char **argv) {
     if (!audio_ok) g_eng.rate = 44100;
     load_settings();
     mapping_load(g_data);
+    stick_config();
+    od2_log("stick: %s%s", g_single_stick ? "single" : "dual", g_stick_disabled ? " (disabled)" : "");
     if (audio_ok && (g_set.out_mode != OUT_STEREO || g_set.out_dev[0] || g_set.cue_dev[0])) audio_apply_routing();
     library_setup();
     library_open(g_music, g_cache, g_eng.rate);
@@ -1048,15 +1295,28 @@ int main(int argc, char **argv) {
     double last = now_seconds(), fps_t = last, next_frame = last; int frames = 0;
     double work_acc = 0; int work_n = 0;
     double next_mem = last + 15;
+    int triggers[2] = { 0 };
+    Uint8 hat = 0;
     while (!g_quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             switch (e.type) {
             case SDL_QUIT: g_quit = 1; break;
+            case SDL_WINDOWEVENT:
+                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    cancel_inputs(); triggers[0] = triggers[1] = 0; hat = 0;
+                }
+                break;
             case SDL_RENDER_TARGETS_RESET: case SDL_RENDER_DEVICE_RESET: ui_backdrop_lost(); break;
+            case SDL_JOYAXISMOTION:
+                if (g_joy && e.jaxis.which == SDL_JoystickInstanceID(g_joy) &&
+                    (e.jaxis.axis == g_axis[0] || e.jaxis.axis == g_axis[1]) &&
+                    !g_stick_disabled && abs(e.jaxis.value) > g_deadzone * 32767)
+                    g_select_alone = 0;
+                break;
             case SDL_JOYBUTTONDOWN:
             case SDL_JOYBUTTONUP: {
-                if (g_gc) break;                       /* the same pad, read as a game controller */
+                if (!g_joy || e.jbutton.which != SDL_JoystickInstanceID(g_joy)) break;
                 g_ui.kb_hints = 0;                     /* hint bar: show pad buttons */
                 int idx = e.jbutton.button;
                 int b = idx < 64 ? g_map[idx] : -1;
@@ -1102,62 +1362,65 @@ int main(int argc, char **argv) {
                 break;
             }
             case SDL_CONTROLLERAXISMOTION: {           /* analog triggers act as L2 / R2 */
-                static int tr[2];
-                if (!g_gc) break;
+                if (!g_gc || e.caxis.which != SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_gc))) break;
+                if ((e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX || e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) &&
+                    !g_stick_disabled && abs(e.caxis.value) > g_deadzone * 32767)
+                    g_select_alone = 0;
                 int k = e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0 : e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ? 1 : -1;
                 if (k < 0) break;
-                int on = tr[k] ? e.caxis.value > 8000 : e.caxis.value > 16000;
-                if (on != tr[k]) { tr[k] = on; if (on) press(k ? B_R2 : B_L2); else release(k ? B_R2 : B_L2); }
+                int on = triggers[k] ? e.caxis.value > 8000 : e.caxis.value > 16000;
+                if (on != triggers[k]) { triggers[k] = on; if (on) press(k ? B_R2 : B_L2); else release(k ? B_R2 : B_L2); }
                 break;
             }
             case SDL_CONTROLLERDEVICEADDED:
                 if (!g_pad_native && !g_gc) {
                     g_gc = SDL_GameControllerOpen(e.cdevice.which);
-                    if (g_gc) { if (g_joy) { SDL_JoystickClose(g_joy); g_joy = NULL; } ui_toast("Gamepad: %s", SDL_GameControllerName(g_gc)); }
+                    if (g_gc) {
+                        if (g_joy) { cancel_inputs(); SDL_JoystickClose(g_joy); g_joy = NULL; }
+                        ui_toast("Gamepad: %s", SDL_GameControllerName(g_gc));
+                    }
                 }
                 break;
             case SDL_CONTROLLERDEVICEREMOVED:
                 if (g_gc && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_gc))) {
+                    cancel_inputs(); triggers[0] = triggers[1] = 0;
                     SDL_GameControllerClose(g_gc); g_gc = NULL; ui_toast("Gamepad disconnected");
+                }
+                break;
+            case SDL_JOYDEVICEADDED:
+                if (g_pad_native && !g_joy) { g_joy = SDL_JoystickOpen(e.jdevice.which); hat = 0; }
+                break;
+            case SDL_JOYDEVICEREMOVED:
+                if (g_joy && e.jdevice.which == SDL_JoystickInstanceID(g_joy)) {
+                    cancel_inputs(); hat = 0;
+                    SDL_JoystickClose(g_joy); g_joy = NULL;
+                    ui_toast("Gamepad disconnected");
                 }
                 break;
             case SDL_DROPFILE:
                 if (e.drop.file) { if (g_desktop) drop_path(e.drop.file); SDL_free(e.drop.file); }
                 break;
             case SDL_JOYHATMOTION: {
-                if (g_gc) break;
+                if (!g_joy || e.jhat.which != SDL_JoystickInstanceID(g_joy)) break;
                 g_ui.kb_hints = 0;
-                static Uint8 prev;
                 Uint8 v = e.jhat.value;
                 int bits[4] = { SDL_HAT_UP, SDL_HAT_DOWN, SDL_HAT_LEFT, SDL_HAT_RIGHT };
                 for (int i = 0; i < 4; i++) {
-                    if ((v & bits[i]) && !(prev & bits[i])) press(B_UP + i);
-                    if (!(v & bits[i]) && (prev & bits[i])) release(B_UP + i);
+                    if ((v & bits[i]) && !(hat & bits[i])) press(B_UP + i);
+                    if (!(v & bits[i]) && (hat & bits[i])) release(B_UP + i);
                 }
-                prev = v;
+                hat = v;
                 break;
             }
             case SDL_KEYDOWN:
             case SDL_KEYUP: {
                 if (e.key.repeat) break;
                 if (e.type == SDL_KEYDOWN) g_ui.kb_hints = 1;  /* hint bar: show keys */
-                int b = -1;
-                switch (e.key.keysym.sym) {
-                case SDLK_a: b = B_Y; break; case SDLK_s: b = B_X; break;
-                case SDLK_k: b = B_B; break; case SDLK_l: b = B_A; break;
-                case SDLK_q: b = B_L1; break; case SDLK_w: b = B_L2; break;
-                case SDLK_o: b = B_R1; break; case SDLK_p: b = B_R2; break;
-                case SDLK_UP: b = B_UP; break; case SDLK_DOWN: b = B_DOWN; break;
-                case SDLK_LEFT: b = B_LEFT; break; case SDLK_RIGHT: b = B_RIGHT; break;
-                case SDLK_RETURN: b = B_START; break; case SDLK_LSHIFT: b = B_SELECT; break;
-                case SDLK_z: b = B_L3; break; case SDLK_m: b = B_R3; break;
-                case SDLK_ESCAPE: g_quit = 1; break;
-                case SDLK_F11:                         /* desktop: fullscreen on / off */
+                SDL_Keycode key = e.key.keysym.sym;
+                if (key == SDLK_F11) {                 /* desktop: fullscreen on / off */
                     if (g_desktop && e.type == SDL_KEYDOWN)
                         SDL_SetWindowFullscreen(win, (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
-                    break;
-                }
-                if (b >= 0) { if (e.type == SDL_KEYDOWN) press(b); else release(b); }
+                } else input_event(1, key, e.type == SDL_KEYDOWN);
                 break;
             }
             }
@@ -1169,7 +1432,9 @@ int main(int argc, char **argv) {
         played_update(dt);
         gain_persist();
         browser_resort_when_analysed();
+        InputContext before_midi = input_context();
         if (mapping_midi_poll() > 0) g_last_input = now_seconds();
+        input_context_change(before_midi);
         apply_pending_cues();
         editor_poll();
         const char *m = deck_message(); if (m) ui_toast("%s", m);

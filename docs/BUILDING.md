@@ -14,15 +14,32 @@ made on a Mac.
 ## Handheld (PortMaster, aarch64)
 
     sudo apt install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu zip
-    make port                         # -> dist/decks4all-1.0-PortMaster.zip
+    make port                         # -> dist/decks4all-1.2-PortMaster.zip
 
 `cross/` holds the SDL2 headers and an aarch64 `libSDL2-2.0.so.0` to link
 against; at run time the handheld's own SDL2 is used. Use your own sysroot
-with `make aarch64 ARM_INC=... ARM_LIB=...`.
+with `make aarch64 ARM_INC=... ARM_LIB=...`. `make port` prefers the cross
+GCC when installed. Otherwise it uses Zig with the
+`aarch64-linux-gnu.2.29` target. A GCC build's glibc requirements come from
+its sysroot; don't assume that build uses the same baseline as Zig.
 
 Install: copy the zip's contents into `roms/ports/` (or install the zip with
-PortMaster). The launcher `decks4all.sh` passes the device's button
-layout in as `OD2_BTN_*` variables and sets the music and data folders.
+PortMaster). The launcher `decks4all.sh` selects the device profile and
+sets the music and data folders. See the [KNULLI install and validation
+steps](../port/decks4all/CONTROLS.md#rg40xx-v-on-knulli) for the RG40XX V.
+
+To check the package without a handheld, run `make test` for a host smoke
+test, `make test-input` for bindings and pad/keyboard workflows, and
+`./test/launcher-profile.sh` for the KNULLI launcher fixtures. Run
+`make port` for the cross-build and use `unzip -t
+dist/decks4all-1.2-PortMaster.zip` to check archive integrity and inspect
+the archive for the launcher, `decks4all/decks4all.aarch64`, `pad.conf`
+and `CONTROLS.md`. Use `readelf -h -d -V build/decks4all.aarch64` to check
+the ELF architecture, dependencies and symbol versions against the target
+firmware. For reference, [PortMaster's RG40XX V KNULLI fixture](https://github.com/PortsMaster/PortMaster-GUI/blob/3269b85e59f31cda7ad595c2ec3ba373b411a221/tools/test_suite/data/device_info.json#L584-L610)
+records `rg40xx-v`, `aarch64`, 640×480 and glibc 2.38; confirm the
+runtime available on the specific firmware build being tested. These
+checks do not replace launching and testing the port on the device.
 
 ## Linux desktop (x86_64)
 

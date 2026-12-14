@@ -13,6 +13,8 @@
  *   676.. 720  hints              change while SELECT is held
  */
 #include "od2.h"
+#include "access_ui.h"
+#include "input.h"
 #include "../third_party/stb_truetype.h"
 #include <math.h>
 #include <stdarg.h>
@@ -970,6 +972,8 @@ static int g_ring = 2048, g_wave_h = 150, g_edwave_h = 270, g_dw = 228;
  * slimmer deck headers and mixer, no hint lines on the deck screen (hold
  * SELECT to see them), no drift check in the grid editor. */
 static int g_compact, g_hints_on = 1;
+static int g_hint_reserve = 46;
+static int hint_height(void) { return g_access_readable ? 84 : 44; }
 #define HDR_H   (g_compact ? 56 : 74)
 #define MIX_H   (g_compact ? 92 : 116)
 #define RING      g_ring
@@ -991,8 +995,9 @@ int ui_init(SDL_Renderer *r) {
     g_compact = SCREEN_H < 560;
     /* fixed rows: 2 headers, 2 overviews, phase row, mixer, hint bar */
     g_hints_on = g_set.lay_hints;
-    g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? 46 : 0)) / 2;   /* 150 at 720 */
-    g_edwave_h = g_compact ? SCREEN_H - 112 - 44 - 46 : 270 + (SCREEN_H - 720);
+    g_hint_reserve = hint_height() + 2;
+    g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? g_hint_reserve : 0)) / 2;   /* 150 at 720 */
+    g_edwave_h = g_compact ? SCREEN_H - 112 - hint_height() - 46 : 270 + (SCREEN_H - 720) - (hint_height() - 44);
     g_dw = (SCREEN_W - 36) / 3;
     if (g_ui.zoom <= 0) g_ui.zoom = 6.f;
     if (g_skin < 0) ui_apply_look();
@@ -1145,11 +1150,41 @@ static float pill(float x, float y, const char *s, Col bg, Col fg) {
     return w + 5;
 }
 
+static int nav_size(int px) { return g_access_readable ? px + 4 : px; }
+static Col nav_fg(Col usual) { return g_access_readable ? WHITE_ : usual; }
+static void nav_backdrop(void) {
+    if (g_access_readable) { col(BLACK_); fill(0, 0, SCREEN_W, SCREEN_H); g_halo = 0; }
+    else backdrop();
+}
+static void nav_head(int h) {
+    if (!g_access_readable) surface(0, 0, SCREEN_W, h);
+}
+static void nav_select(int x, int y, int w, int h) {
+    if (g_access_readable) { col(WHITE_); frame(x, y, w, h); }
+    else selbar(x, y, w, h);
+}
+static void access_status(int x, int y, int focus, int scrub) {
+    char b[112] = "";
+    size_t n = 0;
+    if (g_single_stick && focus) n = (size_t)snprintf(b, sizeof b, "STICK: DECK %c", g_stick_focus ? 'B' : 'A');
+    if (g_single_stick && scrub) n = (size_t)snprintf(b, sizeof b, "SCRUB: %s", g_fine_scrub ? "FINE" : "COARSE");
+    if (g_access_layer_mode != ACCESS_LAYER_HOLD)
+        snprintf(b + n, sizeof b - n, "%s%s: %s", n ? "   |   " : "",
+                 g_access_layer_mode == ACCESS_LAYER_ONESHOT ? "ONE-SHOT" : "LATCHED",
+                 g_active_layer == LAYER_START ? "START" : g_active_layer == LAYER_SELECT ? "SELECT" : "PLAIN");
+    if (!b[0]) return;
+    int fs = g_access_readable ? 20 : 17;
+    int w = (int)text_w(F_BOLD, fs, b) + 16, h = fs + 6;
+    col(BLACK_); fill(x, y, w, h);
+    col(WHITE_); frame(x, y, w, h);
+    text(F_BOLD, fs, x + 8, y + 2, WHITE_, b);
+}
+
 void ui_toast(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vsnprintf(g_ui.toast, sizeof g_ui.toast, fmt, ap);
     va_end(ap);
-    g_ui.toast_until = SDL_GetTicks() + 1600;
+    g_ui.toast_until = SDL_GetTicks() + (Uint32)g_access_toast_ms;
 }
 
 static void fmt_time(char *b, size_t n, double s, int sign) {
@@ -1350,6 +1385,7 @@ static double deck_view_speed(const Deck *d) {
 
 /* ---- deck pieces --------------------------------------------------------- */
 
+static const char *code_label(int keyboard, int code);
 static void draw_header(const Deck *d, int y0) {
     const Track *t = d->track;
     Col dc = DECKC[d->id];
@@ -1363,8 +1399,14 @@ static void draw_header(const Deck *d, int y0) {
 
     char b[64];
     if (!t) {
-        text(F_SEMI, cp ? 20 : 24, tx, y0 + (cp ? 4 : 8), FAINT, "No track");
-        text(F_SEMI, cp ? 15 : 17, tx, y0 + (cp ? 30 : 38), FAINT, "START to browse");
+        int l = LAYER_PLAIN, c;
+        const char *key = "START";
+        if (input_binding(IC_DECK, ACT_BROWSER, g_ui.kb_hints, &l, &c) &&
+            (g_access_readable || c != (g_ui.kb_hints ? SDLK_RETURN : B_START)))
+            key = code_label(g_ui.kb_hints, c);
+        snprintf(b, sizeof b, "%s%s to browse", LAYER_PREFIX[l], key);
+        text(F_SEMI, nav_size(cp ? 20 : 24), tx, y0 + (cp ? 4 : 8), nav_fg(FAINT), "No track");
+        text(F_SEMI, nav_size(cp ? 15 : 17), tx, y0 + (cp ? 30 : 38), nav_fg(FAINT), b);
         return;
     }
     if (cp) {                                   /* title, then "artist" after it in the dim colour */
@@ -1786,25 +1828,64 @@ static void draw_mixer(int y0) {
  * Two lines at the bottom of every screen. On the deck screen they are built
  * from the live button mapping (both layers), so they follow any remap. Labels
  * are the gamepad buttons, or the keyboard keys when the keyboard was used
- * last (g_ui.kb_hints). Fixed screens use templates: @Y, @L1, @SEL, @START,
- * @DPAD, ... become button or key names; [ ... ] is shown on a gamepad only
- * (sticks). */
+ * last (g_ui.kb_hints). Menu templates refer to actions by their legacy
+ * button slots, resolved in the context and layer that dispatches them. */
 static const char *const KB_KEY[B_COUNT] = {
     [B_A] = "L", [B_B] = "K", [B_X] = "S", [B_Y] = "A", [B_L1] = "Q", [B_R1] = "O",
     [B_L2] = "W", [B_R2] = "P", [B_SELECT] = "SHIFT", [B_START] = "ENTER", [B_L3] = "Z",
     [B_R3] = "M", [B_UP] = "UP", [B_DOWN] = "DOWN", [B_LEFT] = "LEFT", [B_RIGHT] = "RIGHT",
 };
+static const int KB_CODE[B_COUNT] = {
+    [B_A] = SDLK_l, [B_B] = SDLK_k, [B_X] = SDLK_s, [B_Y] = SDLK_a,
+    [B_L1] = SDLK_q, [B_R1] = SDLK_o, [B_L2] = SDLK_w, [B_R2] = SDLK_p,
+    [B_SELECT] = SDLK_LSHIFT, [B_START] = SDLK_RETURN, [B_L3] = SDLK_z,
+    [B_R3] = SDLK_m, [B_UP] = SDLK_UP, [B_DOWN] = SDLK_DOWN,
+    [B_LEFT] = SDLK_LEFT, [B_RIGHT] = SDLK_RIGHT,
+};
 static const char *btn_label(int b) { return g_ui.kb_hints ? KB_KEY[b] : BNAME[b]; }
+static int slot_code(int b) { return g_ui.kb_hints ? KB_CODE[b] : b; }
+static const char *code_label(int keyboard, int code) {
+    if (keyboard) for (int b = 0; b < B_COUNT; b++) if (KB_CODE[b] == code) return KB_KEY[b];
+    if (!keyboard) return input_label(0, code);
+    /* SDL_GetKeyName may reuse a small buffer for printable keys. Preserve
+     * each result when a hint formats several names in one expression. */
+    static char labels[16][64];
+    static unsigned at;
+    char *label = labels[at++ % (sizeof labels / sizeof labels[0])];
+    snprintf(label, sizeof labels[0], "%s", input_label(1, code));
+    return label;
+}
+static const char *action_label(int context, int action, int b) {
+    int l, c;
+    if (!input_binding(context, action, g_ui.kb_hints, &l, &c)) {
+        /* In hold mode SELECT's standalone release is a separate gesture. */
+        if (g_single_stick && g_access_layer_mode == ACCESS_LAYER_HOLD && (action == IA_FOCUS || action == IA_SCRUB) &&
+            input_binding(context, IA_SELECT_LAYER, g_ui.kb_hints, &l, &c)) return code_label(g_ui.kb_hints, c);
+        return "--";
+    }
+    return b >= 0 && c == slot_code(b) ? btn_label(b) : code_label(g_ui.kb_hints, c);
+}
+static const char *hint_slot_label(int context, int layer, int b, char *out, size_t n) {
+    int l, c;
+    if (!input_binding(context, IA_UI(layer, b), g_ui.kb_hints, &l, &c)) return "--";
+    const char *key = code_label(g_ui.kb_hints, c);
+    if (l == layer || l == LAYER_PLAIN) return key;
+    snprintf(out, n, "%s%s", LAYER_PREFIX[l], key);
+    return out;
+}
+static int slot_unchanged(int context, int layer, int b) {
+    return input_lookup(context, layer, g_ui.kb_hints, slot_code(b)) == IA_UI(layer, b);
+}
 
 /* a pair of buttons, first for deck A / left / up, second for deck B / right / down */
 static void pair_label(int b1, int b2, char *o, size_t n) {
     const char *dp = g_ui.kb_hints ? "ARROWS" : "D-PAD";
-    if (b1 == B_LEFT && b2 == B_RIGHT) snprintf(o, n, "%s L/R", dp);
-    else if (b1 == B_UP && b2 == B_DOWN) snprintf(o, n, "%s U/D", dp);
-    else snprintf(o, n, "%s/%s", btn_label(b1), btn_label(b2));
+    if (b1 == slot_code(B_LEFT) && b2 == slot_code(B_RIGHT)) snprintf(o, n, "%s L/R", dp);
+    else if (b1 == slot_code(B_UP) && b2 == slot_code(B_DOWN)) snprintf(o, n, "%s U/D", dp);
+    else snprintf(o, n, "%s/%s", code_label(g_ui.kb_hints, b1), code_label(g_ui.kb_hints, b2));
 }
 
-static void hint_expand(const char *t, char *o, size_t n) {
+static void hint_expand(const char *t, char *o, size_t n, int context, int layer) {
     static const struct { const char *tok; int b; } TOK[] = {
         { "@START", B_START }, { "@SEL", B_SELECT }, { "@L1", B_L1 }, { "@L2", B_L2 }, { "@L3", B_L3 },
         { "@R1", B_R1 }, { "@R2", B_R2 }, { "@R3", B_R3 }, { "@UP", B_UP }, { "@DOWN", B_DOWN },
@@ -1818,11 +1899,32 @@ static void hint_expand(const char *t, char *o, size_t n) {
             continue;
         }
         if (*t == '@') {
-            const char *w = NULL; size_t tl = 0;
-            if (!strncmp(t, "@DPAD", 5)) { w = g_ui.kb_hints ? "ARROWS" : "D-PAD"; tl = 5; }
-            else if (!strncmp(t, "@SELECT", 7)) { w = btn_label(B_SELECT); tl = 7; }
+            const char *w = NULL; size_t tl = 0; char label[80];
+            if (!strncmp(t, "@QUIT", 5)) { w = g_ui.kb_hints ? "SHIFT + ENTER" : "SELECT + START"; tl = 5; }
+            else if (!strncmp(t, "@EMERGENCY", 10)) { w = btn_label(B_START); tl = 10; }
+            else if (!strncmp(t, "@DPAD", 5)) { w = g_ui.kb_hints ? "ARROWS" : "D-PAD"; tl = 5; }
+            else if (!strncmp(t, "@CHOOSE", 7)) {
+                if (slot_unchanged(context, LAYER_PLAIN, B_UP) && slot_unchanged(context, LAYER_PLAIN, B_DOWN))
+                    w = g_ui.kb_hints ? "ARROWS" : "D-PAD";
+                else {
+                    snprintf(label, sizeof label, "%s / %s", action_label(context, IA_UI(LAYER_PLAIN, B_UP), B_UP),
+                             action_label(context, IA_UI(LAYER_PLAIN, B_DOWN), B_DOWN));
+                    w = label;
+                }
+                tl = 7;
+            } else if (!strncmp(t, "@SCRUB", 6)) {
+                int a = IA_SCRUB;
+                if (g_access_layer_mode == ACCESS_LAYER_HOLD && !input_binding(context, a, g_ui.kb_hints, NULL, NULL))
+                    a = IA_SELECT_LAYER;
+                w = action_label(context, a, B_SELECT); tl = 6;
+            }
+            else if (!strncmp(t, "@SELECT", 7) || !strncmp(t, "@SEL", 4)) {
+                tl = !strncmp(t, "@SELECT", 7) ? 7 : 4;
+                w = action_label(context, IA_SELECT_LAYER, B_SELECT);
+            } else if (!strncmp(t, "@SORTUP", 7)) { w = action_label(context, IA_UI(LAYER_SELECT, B_UP), B_UP); tl = 7; }
+            else if (!strncmp(t, "@SORTDOWN", 9)) { w = action_label(context, IA_UI(LAYER_SELECT, B_DOWN), B_DOWN); tl = 9; }
             else for (size_t q = 0; q < sizeof TOK / sizeof TOK[0]; q++)
-                if (!strncmp(t, TOK[q].tok, strlen(TOK[q].tok))) { w = btn_label(TOK[q].b); tl = strlen(TOK[q].tok); break; }
+                if (!strncmp(t, TOK[q].tok, strlen(TOK[q].tok))) { w = hint_slot_label(context, layer, TOK[q].b, label, sizeof label); tl = strlen(TOK[q].tok); break; }
             if (w) { while (*w && k + 1 < n) o[k++] = *w++; t += tl; continue; }
         }
         o[k++] = *t++;
@@ -1845,11 +1947,21 @@ static const struct { int a1, a2; const char *pair, *n1, *n2; } HINT_GLOB[] = {
     { ACT_XF_CENTRE, 0, NULL, "centre", NULL },
     { ACT_ZOOM_IN, ACT_ZOOM_OUT, "zoom", "zoom +", "zoom -" },
     { ACT_QUANTIZE, 0, NULL, "quantize", NULL },
+    { IA_JOG_LEFT, IA_JOG_RIGHT, "jog", "jog left", "jog right" },
+    { IA_TEMPO_DOWN, IA_TEMPO_UP, "tempo", "tempo -", "tempo +" },
+    { IA_VOL_DOWN, IA_VOL_UP, "volume", "volume -", "volume +" },
+    { IA_FX_DOWN, IA_FX_UP, "FX", "FX down", "FX up" },
 };
 
-static int btn_for(int layer, int act) {           /* first button with this action, -1 none */
+static int btn_for(int layer, int act) {           /* first input with this action, -1 none */
     if (act <= 0) return -1;
-    for (int b = 0; b < B_COUNT; b++) if (g_pad_map[layer][b] == act) return b;
+    for (int b = 0; b < B_COUNT; b++) {
+        int c = slot_code(b);
+        if (input_lookup(IC_DECK, layer, g_ui.kb_hints, c) == act ||
+            (layer == LAYER_PLAIN && act == ACT_BROWSER && input_start_tap(g_ui.kb_hints, c) == act)) return c;
+    }
+    int l, c;
+    if (input_binding(IC_DECK, act, g_ui.kb_hints, &l, &c) && l == layer) return c;
     return -1;
 }
 static void hcat(char *o, size_t n, const char *sep, const char *item) {
@@ -1868,19 +1980,38 @@ static const char *start_name(int a) {
     }
     return NULL;
 }
+static const char *deck_layer_label(int layer) {
+    return action_label(IC_DECK, layer == LAYER_START ? IA_START_LAYER : IA_SELECT_LAYER,
+                        layer == LAYER_START ? B_START : B_SELECT);
+}
+static void deck_layer_prefix(int layer, char *out, size_t n) {
+    const char *name = deck_layer_label(layer);
+    if (g_access_layer_mode != ACCESS_LAYER_HOLD) { out[0] = 0; return; }
+    if (layer == LAYER_SELECT && !g_ui.kb_hints && !strcmp(name, btn_label(B_SELECT))) name = "SEL";
+    snprintf(out, n, "%s+  ", name);
+}
 static void start_hints(char *l1, char *l2, size_t n) {
-    char ga[300] = "", gb[300] = "", go[400] = "", it[120];
-    for (int b = 0; b < B_COUNT; b++) {
-        int a = g_pad_map[LAYER_START][b];
+    char ga[300] = "", gb[300] = "", go[400] = "", it[120], k[64];
+    for (int b = 0; b < B_COUNT + (g_ui.kb_hints ? IA_COUNT : 0); b++) {
+        int c, a, l;
+        if (b < B_COUNT) { c = slot_code(b); a = input_lookup(IC_DECK, LAYER_START, g_ui.kb_hints, c); }
+        else {
+            a = b - B_COUNT;
+            if (!input_binding(IC_DECK, a, 1, &l, &c) || l != LAYER_START || input_legacy_button(c) >= 0) continue;
+        }
         if (!a) continue;
         const char *nm = start_name(a);
         int dk = action_deck(a);
-        if (nm && dk >= 0) { snprintf(it, sizeof it, "%s %s", btn_label(b), nm); hcat(dk ? gb : ga, dk ? sizeof gb : sizeof ga, "  ", it); }
-        else { snprintf(it, sizeof it, "%s %s", btn_label(b), action_name(a)); hcat(go, sizeof go, "   ", it); }
+        if (nm && dk >= 0) { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, c), nm); hcat(dk ? gb : ga, dk ? sizeof gb : sizeof ga, "  ", it); }
+        else { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, c), input_action_name(IC_DECK, a)); hcat(go, sizeof go, "   ", it); }
     }
-    const char *k = g_ui.kb_hints ? "ENTER+  " : "START+  ";
+    deck_layer_prefix(LAYER_START, k, sizeof k);
     snprintf(l1, n, "%s%s%s%s%s%s", k, ga[0] ? "A:  " : "", ga, ga[0] && gb[0] ? "      " : "", gb[0] ? "B:  " : "", gb);
-    snprintf(l2, n, "%s%s", go[0] ? k : "", go[0] ? go : "stems mute / come back as you press  \xC2\xB7  let START go to return");
+    if (go[0]) snprintf(l2, n, "%s%s", k, go);
+    else if (g_access_layer_mode == ACCESS_LAYER_HOLD)
+        snprintf(l2, n, "stems mute / come back as you press  \xC2\xB7  let %s go to return",
+                 !strcmp(deck_layer_label(LAYER_START), btn_label(B_START)) ? "START" : deck_layer_label(LAYER_START));
+    else snprintf(l2, n, "Stems mute / come back as you press");
 }
 
 static void deck_hints(int layer, char *l1, char *l2, size_t n) {
@@ -1897,11 +2028,11 @@ static void deck_hints(int layer, char *l1, char *l2, size_t n) {
             snprintf(it, sizeof it, "%s %s", pl, HINT_DECK[i].name);
             hcat(HINT_DECK[i].extra ? l2 : l1, n, "   ", it);
         } else if (pair) {
-            snprintf(it, sizeof it, "%s %s %s", btn_label(ba >= 0 ? ba : bb), HINT_DECK[i].name, ba >= 0 ? "A" : "B");
+            snprintf(it, sizeof it, "%s %s %s", code_label(g_ui.kb_hints, ba >= 0 ? ba : bb), HINT_DECK[i].name, ba >= 0 ? "A" : "B");
             hcat(HINT_DECK[i].extra ? l2 : l1, n, "   ", it);
         } else {
-            if (ba >= 0) { snprintf(it, sizeof it, "%s %s", btn_label(ba), HINT_DECK[i].name); hcat(ga, sizeof ga, "  ", it); }
-            if (bb >= 0) { snprintf(it, sizeof it, "%s %s", btn_label(bb), HINT_DECK[i].name); hcat(gb, sizeof gb, "  ", it); }
+            if (ba >= 0) { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, ba), HINT_DECK[i].name); hcat(ga, sizeof ga, "  ", it); }
+            if (bb >= 0) { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, bb), HINT_DECK[i].name); hcat(gb, sizeof gb, "  ", it); }
         }
     }
     if (ga[0] || gb[0]) {                                   /* normal layer: "A:  Y cue ...   B:  B cue ..." */
@@ -1912,72 +2043,155 @@ static void deck_hints(int layer, char *l1, char *l2, size_t n) {
     }
     /* line 2: sticks (gamepad only), deck-less functions, extras, browse */
     char g[600] = "";
-    if (!g_ui.kb_hints) snprintf(g, sizeof g, layer ? "sticks L/R tempo  U/D volume" : "sticks L/R jog  U/D FX  (+SELECT: backspin / FX lock)");
+    if (!g_ui.kb_hints) {
+        const char *s = deck_layer_label(LAYER_SELECT);
+        if (layer) snprintf(g, sizeof g, "%s L/R tempo  U/D volume", g_single_stick ? "stick" : "sticks");
+        else snprintf(g, sizeof g, "%s L/R jog  U/D FX  (+%s: backspin / FX lock)", g_single_stick ? "stick" : "sticks", s);
+    }
     for (size_t i = 0; i < sizeof HINT_GLOB / sizeof HINT_GLOB[0]; i++) {
         int b1 = btn_for(layer, HINT_GLOB[i].a1), b2 = HINT_GLOB[i].a2 ? btn_for(layer, HINT_GLOB[i].a2) : -1;
         if (b1 >= 0 && b2 >= 0) { char pl[40]; pair_label(b1, b2, pl, sizeof pl); snprintf(it, sizeof it, "%s %s", pl, HINT_GLOB[i].pair); hcat(g, sizeof g, "   ", it); }
         else {
-            if (b1 >= 0) { snprintf(it, sizeof it, "%s %s", btn_label(b1), HINT_GLOB[i].n1); hcat(g, sizeof g, "   ", it); }
-            if (b2 >= 0) { snprintf(it, sizeof it, "%s %s", btn_label(b2), HINT_GLOB[i].n2); hcat(g, sizeof g, "   ", it); }
+            if (b1 >= 0) { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, b1), HINT_GLOB[i].n1); hcat(g, sizeof g, "   ", it); }
+            if (b2 >= 0) { snprintf(it, sizeof it, "%s %s", code_label(g_ui.kb_hints, b2), HINT_GLOB[i].n2); hcat(g, sizeof g, "   ", it); }
         }
     }
     if (l2[0]) hcat(g, sizeof g, "   ", l2);
     int bb = btn_for(layer, ACT_BROWSER);
-    if (bb >= 0) { snprintf(it, sizeof it, "%s browse", btn_label(bb)); hcat(g, sizeof g, "   ", it); }
-    if (!layer) { snprintf(it, sizeof it, "hold %s", btn_label(B_SELECT)); hcat(g, sizeof g, "   ", it); }
-    if (!layer && mapping_layer_used(LAYER_START)) { snprintf(it, sizeof it, "hold %s stems", btn_label(B_START)); hcat(g, sizeof g, "   ", it); }
-    snprintf(l2, n, "%s%s", layer ? (g_ui.kb_hints ? "SHIFT+  " : "SEL+  ") : "", g);
-    if (layer) { char t[640]; snprintf(t, sizeof t, "%s%s", g_ui.kb_hints ? "SHIFT+  " : "SEL+  ", l1); snprintf(l1, n, "%s", t); }
+    if (bb >= 0) { snprintf(it, sizeof it, "%s browse", code_label(g_ui.kb_hints, bb)); hcat(g, sizeof g, "   ", it); }
+    if (!layer) {
+        const char *verb = g_access_layer_mode == ACCESS_LAYER_HOLD ? "hold" : "press";
+        const char *s = deck_layer_label(LAYER_SELECT), *t = deck_layer_label(LAYER_START);
+        if (strcmp(s, "--")) { snprintf(it, sizeof it, "%s %s", verb, s); hcat(g, sizeof g, "   ", it); }
+        if (strcmp(t, "--")) { snprintf(it, sizeof it, "%s %s stems", verb, t); hcat(g, sizeof g, "   ", it); }
+        if (g_single_stick) {
+            const char *f = action_label(IC_DECK, IA_FOCUS, B_SELECT);
+            if (strcmp(f, "--")) { snprintf(it, sizeof it, "%s focus", f); hcat(g, sizeof g, "   ", it); }
+        }
+    }
+    char k[64] = "";
+    if (layer) deck_layer_prefix(layer, k, sizeof k);
+    snprintf(l2, n, "%s%s", k, g);
+    if (k[0]) { char t[640]; snprintf(t, sizeof t, "%s%s", k, l1); snprintf(l1, n, "%s", t); }
+}
+
+static int hint_context(void) {
+    if (g_ui.settings) {
+        static const int sub[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT };
+        if (g_ui.sub >= 0 && g_ui.sub < (int)(sizeof sub / sizeof sub[0])) return sub[g_ui.sub];
+        return IC_SETTINGS;
+    }
+    return g_ed.open ? IC_EDITOR : g_ui.browser ? IC_BROWSE : IC_DECK;
+}
+
+static void hint_background(int y0) {
+    if (g_access_readable) { col(BLACK_); fill(0, y0, SCREEN_W, SCREEN_H - y0); }
+    else if (STYLE == STYLE_FLAT) { col(BG); fill(0, y0, SCREEN_W, SCREEN_H - y0); }
+    else surface(0, y0, SCREEN_W, SCREEN_H - y0);                 /* glass / a taskbar */
+    col(g_access_readable ? WHITE_ : LINE); SDL_RenderDrawLine(R, 0, y0, SCREEN_W, y0);
+}
+
+/* Wrap across the two extra rows in large-text mode. Keep ordinary item
+ * groups whole; only split on single spaces when a group itself is too long. */
+static void hint_wrap(const char *line, char out[2][640]) {
+    const int maxw = SCREEN_W - 16;
+    snprintf(out[0], sizeof out[0], "%s", line);
+    out[1][0] = 0;
+    if (text_w(F_SEMI, 20, line) <= maxw) return;
+    size_t best = 0, any = 0;
+    for (size_t i = 1; out[0][i]; i++) if (out[0][i] == ' ' && out[0][i - 1] != ' ') {
+        out[0][i] = 0;
+        if (text_w(F_SEMI, 20, out[0]) > maxw) { out[0][i] = ' '; break; }
+        out[0][i] = ' ';
+        any = i;
+        if (out[0][i + 1] == ' ') best = i;
+    }
+    if (!best) best = any;
+    if (best) {
+        const char *rest = line + best;
+        while (*rest == ' ') rest++;
+        snprintf(out[1], sizeof out[1], "%s", rest);
+        out[0][best] = 0;
+    }
 }
 
 static void draw_hints(int y0) {
-    if (STYLE == STYLE_FLAT) { col(BG); fill(0, y0, SCREEN_W, SCREEN_H - y0); }
-    else surface(0, y0, SCREEN_W, SCREEN_H - y0);                 /* glass / a taskbar */
-    col(LINE); SDL_RenderDrawLine(R, 0, y0, SCREEN_W, y0);
+    hint_background(y0);
     /* The two lines only change with the screen, the SELECT layer, the input
      * device or the mapping: build and measure them only then. */
-    int screen = g_ed.open && !g_ui.settings ? 1 : g_ui.settings ? 2 + g_ui.sub : g_ui.browser ? 7 : 8;
+    int context = hint_context(), layer = g_ui.select_held ? LAYER_SELECT : g_ui.start_held ? LAYER_START : g_active_layer;
     uint32_t key = 2166136261u;
-    int parts[4] = { screen, g_ui.select_held + 2 * g_ui.start_held, g_ui.kb_hints, SCREEN_W };
-    for (int i = 0; i < 4; i++) { key ^= (uint32_t)parts[i]; key *= 16777619u; }
-    if (screen == 8) for (int i = 0; i < NLAYERS * B_COUNT; i++) { key ^= (uint32_t)g_pad_map[i / B_COUNT][i % B_COUNT]; key *= 16777619u; }
+    uint32_t parts[] = { (uint32_t)context, (uint32_t)layer, (uint32_t)g_ui.kb_hints, (uint32_t)SCREEN_W,
+                         input_revision(), (uint32_t)g_single_stick, (uint32_t)g_access_layer_mode };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) { key ^= parts[i]; key *= 16777619u; }
     static uint32_t ckey; static int cfs, cvalid; static float cw[2]; static char l1[640], l2[640];
+    static char large[2][2][640];
     if (!cvalid || key != ckey) {
     const char *t1, *t2;
-    if (g_ed.open && !g_ui.settings) {
-        if (g_ui.select_held) {
-            t1 = "@SEL+  @Y snap to the kicks    @L2 / @R2 BPM \xC3\xB7" "2 / x2    @A round BPM    @UP / @DOWN zoom";
-            t2 = "@SEL+  @B undo all changes    @X back to automatic grid    @START quit";
+    if (context == IC_EDITOR) {
+        if (layer == LAYER_SELECT) {
+            t1 = g_access_layer_mode == ACCESS_LAYER_HOLD
+               ? "@SEL+  @Y snap to the kicks    @L2 / @R2 BPM \xC3\xB7" "2 / x2    @A round BPM    @UP / @DOWN zoom"
+               : "@Y snap to kicks    @L2 / @R2 BPM \xC3\xB7" "2 / x2    @A round BPM    @UP / @DOWN zoom";
+            t2 = g_access_layer_mode == ACCESS_LAYER_HOLD
+               ? "@SEL+  @B undo all changes    @X back to automatic grid    @EMERGENCY quit"
+               : "@B undo all changes    @X back to automatic grid";
         } else {
-            t1 = "@DPAD L/R move grid  U/D BPM   @Y beat on playhead   @A beat 1 here   @X metronome";
-            t2 = "[sticks scrub   ]@L1/@R1 1 bar   @L2/@R2 16 bars   @START play   @B back   hold @SELECT";
+            t1 = slot_unchanged(context, LAYER_PLAIN, B_LEFT) && slot_unchanged(context, LAYER_PLAIN, B_RIGHT) &&
+                 slot_unchanged(context, LAYER_PLAIN, B_UP) && slot_unchanged(context, LAYER_PLAIN, B_DOWN)
+               ? "@DPAD L/R move grid  U/D BPM   @Y beat on playhead   @A beat 1 here   @X metronome"
+               : "@LEFT/@RIGHT move grid   @UP/@DOWN BPM   @Y beat on playhead   @A beat 1 here   @X metronome";
+            t2 = g_single_stick ? "@SCRUB scrub mode   @L1/@R1 1 bar   @L2/@R2 16 bars   @START play   @B back   @SELECT layer"
+               : g_access_layer_mode != ACCESS_LAYER_HOLD ? "[sticks scrub   ]@L1/@R1 1 bar   @L2/@R2 16 bars   @START play   @B back   @SELECT layer"
+               : "[sticks scrub   ]@L1/@R1 1 bar   @L2/@R2 16 bars   @START play   @B back   hold @SELECT";
         }
-    } else if (g_ui.settings && g_ui.sub == 1) {
-        t1 = "@UP / @DOWN choose    @A assign a pad button    @X MIDI learn    @Y clear";
-        t2 = "@L1 / @R1 page    @B back (saves)    @SELECT + @START quit";
-    } else if (g_ui.settings && g_ui.sub == 3) {
+    } else if (context == IC_MAPPING) {
+        t1 = "@UP/@DOWN choose   @LEFT/@RIGHT context   @A assign   @X MIDI   @Y clear";
+        t2 = "@L1/@R1 page   @B back";
+    } else if (context == IC_CREDITS) {
         t1 = "@UP / @DOWN scroll";
-        t2 = "@B back    @SELECT + @START quit";
-    } else if (g_ui.settings && (g_ui.sub == 2 || g_ui.sub == 4 || g_ui.sub == 5 || g_ui.sub == 6)) {
+        t2 = "@B back    @QUIT quit";
+    } else if (context == IC_AUDIO || context == IC_GAIN || context == IC_STEMS || context == IC_LAYOUT) {
         t1 = "@UP / @DOWN choose    @LEFT / @RIGHT change (applies at once)";
-        t2 = "@B back (saves)    @SELECT + @START quit";
-    } else if (g_ui.settings) {
-        t1 = "@DPAD @UP / @DOWN choose    @LEFT / @RIGHT change (applies live)";
-        t2 = "@B or @R2 back to BROWSE (saves)    @SELECT + @START quit";
-    } else if (g_ui.browser) {
-        t1 = "@DPAD[ / L-STICK] select    @LEFT / @RIGHT folder up / open    @L1 / @R1 page    @Y / @B load A / B";
-        t2 = "@X / @A play A / B    @L2 GRID EDITOR    @R2 SETTINGS    @SEL+@UP/@DOWN sort    @START close";
+        t2 = "@B back (saves)    @QUIT quit";
+    } else if (context == IC_SETTINGS) {
+        t1 = slot_unchanged(context, LAYER_PLAIN, B_UP) && slot_unchanged(context, LAYER_PLAIN, B_DOWN)
+           ? "@DPAD @UP / @DOWN choose    @LEFT / @RIGHT change (applies live)"
+           : "@UP / @DOWN choose    @LEFT / @RIGHT change (applies live)";
+        t2 = "@B or @R2 back to BROWSE (saves)    @QUIT quit";
+    } else if (context == IC_BROWSE) {
+        t1 = "@CHOOSE[ / L-STICK] select    @LEFT / @RIGHT folder up / open    @L1 / @R1 page    @Y / @B load A / B";
+        t2 = g_access_layer_mode == ACCESS_LAYER_HOLD
+           ? "@X / @A play A / B    @L2 GRID EDITOR    @R2 SETTINGS    @SEL+@SORTUP/@SORTDOWN sort    @START close"
+           : "@X / @A play A / B    @L2 GRID EDITOR    @R2 SETTINGS    @SEL layer for @SORTUP/@SORTDOWN sort    @START close";
     } else {
-        deck_hints(g_ui.select_held ? LAYER_SELECT : g_ui.start_held ? LAYER_START : LAYER_PLAIN, l1, l2, sizeof l1);
+        deck_hints(layer, l1, l2, sizeof l1);
         t1 = t2 = NULL;
     }
-    if (t1) { hint_expand(t1, l1, sizeof l1); hint_expand(t2, l2, sizeof l2); }
+    if (t1) {
+        int hint_layer = context == IC_EDITOR && layer == LAYER_SELECT ? layer : LAYER_PLAIN;
+        hint_expand(t1, l1, sizeof l1, context, hint_layer); hint_expand(t2, l2, sizeof l2, context, hint_layer);
+        if (context == IC_EDITOR && layer == LAYER_PLAIN) {
+            const char *back = action_label(context, IA_SEEK_BACK, -1), *fwd = action_label(context, IA_SEEK_FWD, -1);
+            if (strcmp(back, "--") || strcmp(fwd, "--")) {
+                char it[80]; snprintf(it, sizeof it, "%s/%s seek", back, fwd);
+                hcat(l2, sizeof l2, "   ", it);
+            }
+        }
+    }
     cfs = text_w(F_SEMI, 15, l1) > SCREEN_W - 8 || text_w(F_SEMI, 15, l2) > SCREEN_W - 8 ? 13 : 15;
     cw[0] = text_w(F_SEMI, cfs, l1); cw[1] = text_w(F_SEMI, cfs, l2);
+    hint_wrap(l1, large[0]); hint_wrap(l2, large[1]);
     ckey = key; cvalid = 1;
     }
+    if (g_access_readable) {
+        int line = 0;
+        for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) if (large[i][j][0])
+            text_fit(F_SEMI, 20, 8, y0 + 2 + 20 * line++, SCREEN_W - 16, WHITE_, large[i][j]);
+        return;
+    }
     int fs = cfs;
-    Col c = g_ui.select_held || (g_ui.start_held && screen == 8) ? LOOPC : DIM;
+    Col c = g_ui.select_held || (g_ui.start_held && context == IC_DECK) ? LOOPC : DIM;
     for (int k = 0; k < 2; k++) {
         const char *l = k ? l2 : l1; float y = y0 + (k ? 23 : 4);
         float w = cw[k];
@@ -1989,9 +2203,10 @@ static void draw_hints(int y0) {
 /* ---- browser ----------------------------------------------------------- */
 
 static void draw_browser(void) {
-    backdrop();
-    surface(0, 0, SCREEN_W, 50);
-    text(F_BOLD, 24, 14, 10, TEXT, "BROWSE");
+    nav_backdrop();
+    nav_head(50);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "BROWSE");
+    access_status(14 + (int)text_w(F_BOLD, nav_size(24), "BROWSE") + 16, 5, 0, 0);
     char b[256];
     int pending = 0;
     for (int i = 0; i < g_lib.n; i++) if (g_lib.e[i].kind == LIB_TRACK && (g_lib.e[i].state == 0 || g_lib.e[i].state == 2)) pending++;
@@ -1999,20 +2214,22 @@ static void draw_browser(void) {
     if (g_lib.ndirs) snprintf(nd, sizeof nd, "%d folder%s \xC2\xB7 ", g_lib.ndirs, g_lib.ndirs == 1 ? "" : "s");
     if (pending && !atomic_load(&g_lib.done)) snprintf(b, sizeof b, "%s%d tracks \xC2\xB7 analysing %d", nd, g_lib.ntracks, pending);
     else snprintf(b, sizeof b, "%s%d tracks", nd, g_lib.ntracks);
-    text_r(F_SEMI, 17, SCREEN_W - 14, 8, DIM, b);
+    text_r(F_SEMI, nav_size(17), SCREEN_W - 14, 8, nav_fg(DIM), b);
     snprintf(b, sizeof b, "SORT  %s", SORT_NAMES[g_set.sort]);
-    float sw = text_w(F_BOLD, 13, b);
-    text_r(F_BOLD, 13, SCREEN_W - 14, 30, g_set.sort ? DIM : FAINT, b);
-    text_fit(F_SEMI, 13, 120, 30, SCREEN_W - 150 - (int)sw, FAINT, g_lib.root[0] ? g_lib.root : "all drives");
+    float sw = text_w(F_BOLD, nav_size(13), b);
+    text_r(F_BOLD, nav_size(13), SCREEN_W - 14, 30, nav_fg(g_set.sort ? DIM : FAINT), b);
+    text_fit(F_SEMI, nav_size(13), g_access_readable ? 136 : 120, 30, SCREEN_W - (g_access_readable ? 166 : 150) - (int)sw,
+             nav_fg(FAINT), g_lib.root[0] ? g_lib.root : "all drives");
 
     if (g_lib.n == 0) {
-        text_c(F_SEMI, 20, SCREEN_W / 2, SCREEN_H / 2 - 80, TEXT, "No music found");
+        text_c(F_SEMI, nav_size(20), SCREEN_W / 2, SCREEN_H / 2 - 80, nav_fg(TEXT), "No music found");
         snprintf(b, sizeof b, "Copy MP3, FLAC or WAV files into %s", g_lib.root[0] ? g_lib.root : "a folder");
-        text_c(F_SEMI, 15, SCREEN_W / 2, SCREEN_H / 2 - 46, DIM, b);
-        draw_hints(SCREEN_H - 44);
+        if (g_access_readable) text_fit(F_SEMI, nav_size(15), 14, SCREEN_H / 2 - 46, SCREEN_W - 28, WHITE_, b);
+        else text_c(F_SEMI, 15, SCREEN_W / 2, SCREEN_H / 2 - 46, DIM, b);
+        draw_hints(SCREEN_H - hint_height());
         return;
     }
-    const int row_h = 50, top = 54, rows = (SCREEN_H - 44 - top) / row_h;
+    const int row_h = g_access_readable ? 56 : 50, top = 54, rows = (SCREEN_H - hint_height() - top) / row_h;
     if (g_ui.sel < 0) g_ui.sel = 0;
     if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
     if (g_ui.sel < g_ui.scroll) g_ui.scroll = g_ui.sel;
@@ -2022,19 +2239,19 @@ static void draw_browser(void) {
         if (i >= g_lib.n) break;
         LibEntry *e = &g_lib.e[i];
         int y = top + r * row_h;
-        if (i == g_ui.sel) { selbar(0, y, SCREEN_W - 8, row_h - 2); col(TEXT); fill(0, y, 4, row_h - 2); }
+        if (i == g_ui.sel) { nav_select(0, y, SCREEN_W - 8, row_h - 2); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 2); }
         else { col(PANEL); fill(0, y + row_h - 2, SCREEN_W - 8, 1); }
         if (e->kind != LIB_TRACK) {                      /* the parent folder, or a sub-folder */
-            col(i == g_ui.sel ? TEXT : DIM);
+            col(nav_fg(i == g_ui.sel ? TEXT : DIM));
             if (e->kind == LIB_UP) {                     /* an arrow pointing up */
                 for (int k = 0; k < 11; k++) fill(33 - k, y + 12 + k, 2 * k + 1, 1);
                 fill(29, y + 23, 9, 12);
             } else {                                     /* a folder */
                 fill(20, y + 15, 12, 4); fill(20, y + 18, 28, 17);
-                col(i == g_ui.sel ? SELC : BG); fill(22, y + 21, 24, 12);
+                col(g_access_readable ? BLACK_ : i == g_ui.sel ? SELC : BG); fill(22, y + 21, 24, 12);
             }
-            text_fit(F_SEMI, 20, 62, y + 4, SCREEN_W - 90, TEXT, e->title);
-            if (e->artist[0]) text_fit(F_SEMI, 15, 62, y + 28, SCREEN_W - 90, DIM, e->artist);
+            text_fit(F_SEMI, nav_size(20), 62, y + 4, SCREEN_W - 90, nav_fg(TEXT), e->title);
+            if (e->artist[0]) text_fit(F_SEMI, nav_size(15), 62, y + 28, SCREEN_W - 90, nav_fg(DIM), e->artist);
             continue;
         }
         /* played this set: a tick and its place in the set, the title dimmed */
@@ -2057,8 +2274,8 @@ static void draw_browser(void) {
                 text_c(F_BOLD, 17, bx + 10, y + 14, BG, L);
             }
         }
-        text_fit(F_SEMI, 20, 62, y + 4, SCREEN_W - 200, played && i != g_ui.sel ? DIM : TEXT, e->title);
-        text_fit(F_SEMI, 15, 62, y + 28, SCREEN_W - 200, played && i != g_ui.sel ? FAINT : DIM, e->artist);
+        text_fit(F_SEMI, nav_size(20), 62, y + 4, SCREEN_W - 200, nav_fg(played && i != g_ui.sel ? DIM : TEXT), e->title);
+        text_fit(F_SEMI, nav_size(15), 62, y + 28, SCREEN_W - 200, nav_fg(played && i != g_ui.sel ? FAINT : DIM), e->artist);
         if (e->state == 1) { snprintf(b, sizeof b, "%.2f", e->bpm); text_r(F_BOLD, 24, SCREEN_W - 20, y + 4, TEXT, b); }
         else if (e->state == 0 || e->state == 2) text_r(F_SEMI, 17, SCREEN_W - 20, y + 8, FAINT, "\xE2\x80\xA6");
         else text_r(F_SEMI, 15, SCREEN_W - 20, y + 8, FAINT, "no tempo");
@@ -2074,12 +2291,12 @@ static void draw_browser(void) {
     }
     /* scrollbar */
     if (g_lib.n > rows) {
-        int th = SCREEN_H - 44 - top, bh = th * rows / g_lib.n; if (bh < 20) bh = 20;
+        int th = SCREEN_H - hint_height() - top, bh = th * rows / g_lib.n; if (bh < 20) bh = 20;
         int by = top + (th - bh) * g_ui.scroll / (g_lib.n - rows);
         col(LINE); fill(SCREEN_W - 6, top, 4, th);
         col(DIM); fill(SCREEN_W - 6, by, 4, bh);
     }
-    draw_hints(SCREEN_H - 44);
+    draw_hints(SCREEN_H - hint_height());
 }
 
 /* ---- grid editor ------------------------------------------------------- */
@@ -2168,17 +2385,18 @@ static void drift_window(int i, const Track *t, double len, int x0, int y0) {
 static void draw_editor(void) {
     Track *t = g_ed.t;
     char b[256], tm[24], tl[24];
-    backdrop();
-    surface(0, 0, SCREEN_W, 62);
-    text(F_BOLD, 24, 14, 4, TEXT, "GRID EDITOR");
-    if (!t) { draw_hints(SCREEN_H - 44); return; }
+    nav_backdrop();
+    nav_head(62);
+    text(F_BOLD, nav_size(24), 14, 4, nav_fg(TEXT), "GRID EDITOR");
+    access_status(14 + (int)text_w(F_BOLD, nav_size(24), "GRID EDITOR") + 16, 5, 0, 1);
+    if (!t) { draw_hints(SCREEN_H - hint_height()); return; }
     if (t->artist[0]) snprintf(b, sizeof b, "%s - %s", t->artist, t->title); else snprintf(b, sizeof b, "%s", t->title);
-    text_fit(F_SEMI, 17, 14, 36, SCREEN_W - 250, DIM, b);
+    text_fit(F_SEMI, nav_size(17), 14, 36, SCREEN_W - 250, nav_fg(DIM), b);
     int an = atomic_load(&t->analysed);
     int grid = an == 1 && t->bpm > 0;
     if (grid) snprintf(b, sizeof b, "%.2f", t->bpm); else snprintf(b, sizeof b, an == 0 ? "..." : "--");
-    text_r(F_BOLD, 30, SCREEN_W - 14, 0, TEXT, b);
-    text_r(F_SEMI, 13, SCREEN_W - 14, 40, FAINT, "BPM");
+    text_r(F_BOLD, 30, SCREEN_W - 14, 0, nav_fg(TEXT), b);
+    text_r(F_SEMI, nav_size(13), SCREEN_W - 14, 40, nav_fg(FAINT), "BPM");
     if (g_ed.user_grid) pill(SCREEN_W - 160, 40, "EDITED GRID", HPFC, BG);
     else if (grid) pill(SCREEN_W - 140, 40, "AUTO GRID", LINE, DIM);
 
@@ -2254,19 +2472,23 @@ static void draw_editor(void) {
         for (int i = 0; i < 3; i++) { int x = 8 + (int)(g_dc.c[i] / l2 * OVW); col(LOOPC); fill(x - 1, oy + 24, 3, 8); }
         col(TEXT); fill(px - 1, oy, 2, 32);
     }
-    if (g_compact) { draw_hints(SCREEN_H - 44); return; }   /* no room for the drift check */
+    if (g_compact) { draw_hints(SCREEN_H - hint_height()); return; }   /* no room for the drift check */
 
-    text(F_SEMI, 13, 8, 432 + dy, FAINT, "DRIFT CHECK -- early, middle and late in the track: the lines should sit on the kicks in all three");
-    if (len > 2) for (int i = 0; i < 3; i++) drift_window(i, t, len, 8 + i * (DW + 10), 472 + dy);
+    const int drift_y = dy - (hint_height() - 44);
+    text_fit(F_SEMI, nav_size(13), 8, 432 + drift_y, SCREEN_W - 16, nav_fg(FAINT),
+             "DRIFT CHECK -- early, middle and late in the track: the lines should sit on the kicks in all three");
+    if (len > 2) for (int i = 0; i < 3; i++) drift_window(i, t, len, 8 + i * (DW + 10), 472 + drift_y);
 
     /* tips */
     const char *tip = !grid ? (an == 0 ? "Analysing the track... the grid appears when it is done."
-                                       : "No tempo found. Put the playhead on a kick and press Y, then set the BPM with UP / DOWN.")
-                            : "Playhead on a kick + Y   \xC2\xB7   on a bar start + A   \xC2\xB7   UP / DOWN until all three line up";
-    text_c(F_SEMI, 15, SCREEN_W / 2, 612 + dy, DIM, tip);
+                                       : "No tempo found. Put the playhead on a kick and press @Y, then set the BPM with @UP / @DOWN.")
+                            : "Playhead on a kick + @Y   \xC2\xB7   on a bar start + @A   \xC2\xB7   @UP / @DOWN until all three line up";
+    hint_expand(tip, b, sizeof b, IC_EDITOR, LAYER_PLAIN);
+    if (g_access_readable) text_fit(F_SEMI, nav_size(15), 8, 612 + drift_y, SCREEN_W - 16, WHITE_, b);
+    else text_c(F_SEMI, 15, SCREEN_W / 2, 612 + dy, DIM, b);
     snprintf(b, sizeof b, "Saved by itself for this track only. Other tracks are not touched.");
-    text_c(F_SEMI, 13, SCREEN_W / 2, 640 + dy, FAINT, b);
-    draw_hints(SCREEN_H - 44);
+    text_c(F_SEMI, nav_size(13), SCREEN_W / 2, 640 + drift_y, nav_fg(FAINT), b);
+    draw_hints(SCREEN_H - hint_height());
 }
 
 /* little plot of a crossfader curve: deck A and deck B gain across the travel */
@@ -2302,94 +2524,398 @@ static void scrollbar(int top, int rows, int row_h, int n, int scroll) {
     col(DIM); fill(SCREEN_W - 6, by, 4, bh);
 }
 
-static void draw_mapping(void) {
-    char b[200], pb[48], mb[48];
-    backdrop();
-    surface(0, 0, SCREEN_W, 74);
-    text(F_BOLD, 24, 14, 6, TEXT, "BUTTON & MIDI MAPPING");
-    const char *md = mapping_midi_device();
-    if (md) { snprintf(b, sizeof b, "MIDI: %s", md); text_r(F_SEMI, 15, SCREEN_W - 14, 12, GOOD, b); }
-    else text_r(F_SEMI, 15, SCREEN_W - 14, 12, FAINT, "MIDI: none (plug a controller into the OTG port)");
-    text(F_SEMI, 13, 22, 50, FAINT, "DECK SCREEN ACTION");
-    text_r(F_SEMI, 13, SCREEN_W - 200, 50, FAINT, "PAD BUTTON");
-    text_r(F_SEMI, 13, SCREEN_W - 20, 50, FAINT, "MIDI");
-    const int top = 78, row_h = 42, hint_y = SCREEN_H - 44, bottom = hint_y - 20;
-    int rows = (bottom - top) / row_h; if (rows > NACT) rows = NACT;
-    list_window(g_ui.sub_sel, NACT, rows, &g_ui.sub_scroll);
-    for (int r = 0; r < rows; r++) {
-        int a = g_ui.sub_scroll + r, y = top + r * row_h, sel = a == g_ui.sub_sel;
-        if (sel) { selbar(0, y, SCREEN_W - 8, row_h - 3); col(TEXT); fill(0, y, 4, row_h - 3); }
-        else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W - 8, 1); }
-        int ty = y + (row_h - 3 - 20) / 2;
-        if (a == 0) {
-            text(F_BOLD, 17, 22, ty, sel ? TEXT : DIM, "RESTORE THE DEFAULT MAPPING");
-            text_r(F_SEMI, 15, SCREEN_W - 20, ty + 1, g_ui.map_confirm ? BARC : FAINT, g_ui.map_confirm ? "press A again to confirm" : "A, then A again");
-            continue;
-        }
-        int dk = action_deck(a);
-        if (dk >= 0) { col(DECKC[dk]); fill(10, y + 9, 4, row_h - 21); }
-        text_fit(F_SEMI, 17, 22, ty, SCREEN_W - 390, sel ? TEXT : DIM, action_name(a));
-        int l, bt;
-        if (action_continuous(a)) snprintf(pb, sizeof pb, "MIDI only");
-        else if (mapping_pad_of(a, &l, &bt)) snprintf(pb, sizeof pb, "%s%s", LAYER_PREFIX[l], BNAME[bt]);
-        else snprintf(pb, sizeof pb, "--");
-        text_r(F_BOLD, 17, SCREEN_W - 200, ty, action_continuous(a) ? FAINT : sel ? DECKC[dk >= 0 ? dk : 0] : TEXT, pb);
-        midi_bind_text(&g_midi_map[a], mb, sizeof mb);
-        text_r(F_SEMI, 15, SCREEN_W - 20, ty + 1, g_midi_map[a].type ? TEXT : FAINT, mb);
+/* An edit is committed only from Review. The capture button itself never
+ * confirms a change, even if it is also the menu's confirm button. */
+enum { MAP_LIST, MAP_SETUP, MAP_CAPTURE, MAP_REVIEW };
+enum { MAP_ASSIGN, MAP_CLEAR, MAP_RESTORE };
+enum { MAP_PAD, MAP_KEY, MAP_MIDI };
+static const char *const MAP_CONTEXT[IC_COUNT] = {
+    [IC_DECK] = "Decks", [IC_BROWSE] = "Browse", [IC_SETTINGS] = "Settings",
+    [IC_MAPPING] = "Mapping", [IC_AUDIO] = "Audio routing", [IC_CREDITS] = "Credits",
+    [IC_GAIN] = "Gain & loudness", [IC_STEMS] = "Stems", [IC_LAYOUT] = "Layout",
+    [IC_EDITOR] = "Grid Editor",
+};
+static const char *const MAP_DEVICE[] = { "Gamepad", "Keyboard", "MIDI" };
+static const char *const MAP_LAYER[] = { "Plain", "SELECT", "START" };
+static struct {
+    InputContext ctx;
+    int stage, op, action, device, layer, code, field, slot;
+    char message[160];
+} g_map_ui;
+
+static int map_midi_action(void) {
+    return g_map_ui.ctx == IC_DECK && g_map_ui.action > 0 && g_map_ui.action < NACT;
+}
+
+static int map_actions[IA_COUNT], map_context_cached = -1, map_n;
+static int map_row_count(InputContext ctx) {
+    if (map_context_cached != (int)ctx) {
+        map_context_cached = ctx;
+        map_n = 1;                                 /* Restore all defaults */
+        for (int i = 0, a; (a = input_action_at(ctx, i)); i++) map_actions[map_n++] = a;
+        /* Continuous actions are not button targets, but must remain learnable. */
+        if (ctx == IC_DECK)
+            for (int a = 1; a < NACT; a++) if (action_continuous(a)) map_actions[map_n++] = a;
     }
-    scrollbar(top, rows, row_h, NACT, g_ui.sub_scroll);
-    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   saved to data/mapping.conf   \xC2\xB7   SELECT + START always quits", g_ui.sub_sel + 1, NACT);
-    text_c(F_SEMI, 13, SCREEN_W / 2, bottom + 2, FAINT, b);
-    /* waiting for a button / a MIDI control */
-    int learn = mapping_midi_learning();
-    if (g_ui.map_wait || learn > 0) {
-        int a = g_ui.map_wait ? g_ui.sub_sel : learn;
-        const int py = SCREEN_H / 2 - 110;          /* 250 at 720 */
-        cola(BG, 235); fill(40, py, SCREEN_W - 80, 170);
-        col(DECKC[action_deck(a) >= 0 ? action_deck(a) : 0]); frame(40, py, SCREEN_W - 80, 170);
-        text_c(F_BOLD, 24, SCREEN_W / 2, py + 20, TEXT, action_name(a));
-        if (g_ui.map_wait) {
-            int left = (int)(g_ui.map_wait_until - SDL_GetTicks()) / 1000 + 1;
-            text_c(F_SEMI, 20, SCREEN_W / 2, py + 64, LOOPC, "Press the pad button for it");
-            snprintf(b, sizeof b, "hold SELECT for the SELECT layer   \xC2\xB7   %d s", left);
-            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, b);
+    return map_n;
+}
+
+static int map_row_action(InputContext ctx, int row) {
+    return row > 0 && row < map_row_count(ctx) ? map_actions[row] : 0;
+}
+
+static const char *map_action_name(InputContext ctx, int a) {
+    return ctx == IC_DECK && a > 0 && a < NACT ? action_name(a) : input_action_name(ctx, a);
+}
+
+static int map_safe_mode(void) {
+    const char *safe = getenv("OD2_SAFE_BINDINGS");
+    return safe && !strcmp(safe, "1");
+}
+
+void ui_mapping_cancel_capture(void) {
+    if (g_map_ui.stage != MAP_LIST && g_map_ui.device == MAP_MIDI) mapping_midi_learn(-1);
+    g_map_ui.stage = MAP_LIST;
+    g_map_ui.message[0] = 0;
+}
+
+void ui_mapping_open(void) {
+    ui_mapping_cancel_capture();
+    memset(&g_map_ui, 0, sizeof g_map_ui);
+    g_ui.sub_sel = 1;
+    g_ui.sub_scroll = 0;
+}
+
+int ui_mapping_capturing(void) { return g_map_ui.stage != MAP_LIST; }
+
+static void map_label(int layer, int keyboard, int code, char *out, size_t n) {
+    snprintf(out, n, "%s%s", LAYER_PREFIX[layer], code_label(keyboard, code));
+}
+
+static void map_binding_text(InputContext ctx, int a, int device, int defaults, char *out, size_t n) {
+    int l, c, keyboard = device == MAP_KEY;
+    if (device == MAP_MIDI) {
+        if (defaults || ctx != IC_DECK || a <= 0 || a >= NACT) snprintf(out, n, "--");
+        else midi_bind_text(&g_midi_map[a], out, n);
+    } else if (defaults ? input_default_binding(ctx, a, keyboard, &l, &c) : input_binding(ctx, a, keyboard, &l, &c)) {
+        map_label(l, keyboard, c, out, n);
+    } else if (g_single_stick && g_access_layer_mode == ACCESS_LAYER_HOLD && (a == IA_FOCUS || a == IA_SCRUB) &&
+               (defaults ? input_default_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c)
+                         : input_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c))) {
+        snprintf(out, n, "%s alone", code_label(keyboard, c));
+    } else snprintf(out, n, "--");
+}
+
+static int map_can_choose_layer(void) {
+    return g_map_ui.device != MAP_MIDI && g_map_ui.op == MAP_ASSIGN &&
+           g_map_ui.action != IA_SELECT_LAYER && g_map_ui.action != IA_START_LAYER;
+}
+
+static int map_can_choose_slot(void) { return g_map_ui.device == MAP_PAD && g_map_ui.op == MAP_ASSIGN && g_map_ui.ctx == IC_DECK && g_single_stick; }
+static int map_setup_fields(void) { return 2 + map_can_choose_layer() + map_can_choose_slot(); }
+
+static void map_review_code(int code) {
+    g_map_ui.code = code;
+    g_map_ui.stage = MAP_REVIEW;
+    int prev = input_lookup(g_map_ui.ctx, g_map_ui.layer, g_map_ui.device == MAP_KEY, code);
+    if (prev && prev != g_map_ui.action)
+        snprintf(g_map_ui.message, sizeof g_map_ui.message, "Overrides: %s", map_action_name(g_map_ui.ctx, prev));
+}
+
+int ui_mapping_capture(int keyboard, int code) {
+    if (g_map_ui.stage != MAP_CAPTURE || g_map_ui.device == MAP_MIDI || g_map_ui.device != keyboard) return 0;
+    if (keyboard && (code == SDLK_ESCAPE || code == SDLK_F11 || code == SDLK_UNKNOWN)) return 0;
+    if (!keyboard && (code < 0 || code >= B_COUNT)) return 0;
+    map_review_code(code);
+    return 1;
+}
+
+static void map_begin_capture(void) {
+    if (g_map_ui.op == MAP_CLEAR) { g_map_ui.stage = MAP_REVIEW; return; }
+    if (g_map_ui.device == MAP_MIDI) {
+        if (!mapping_midi_device()) {
+            snprintf(g_map_ui.message, sizeof g_map_ui.message, "No MIDI device connected");
+            return;
+        }
+        mapping_midi_learn(g_map_ui.action);
+    } else if (map_can_choose_slot() && g_map_ui.slot) {
+        map_review_code(g_map_ui.slot == 1 ? B_L3 : B_R3);
+        return;
+    }
+    g_map_ui.message[0] = 0;
+    g_map_ui.stage = MAP_CAPTURE;
+}
+
+static void map_finish(void) {
+    char msg[160] = "";
+    int ok = 0, kb = g_map_ui.device == MAP_KEY;
+    if (g_map_ui.op == MAP_RESTORE) {
+        mapping_defaults(); ok = 1; snprintf(msg, sizeof msg, "Default mapping restored");
+    } else if (g_map_ui.device == MAP_MIDI) {
+        int a = g_map_ui.action;
+        if (g_map_ui.op == MAP_CLEAR) {
+            g_midi_map[a] = (MidiBind){0}; ok = 1;
+        } else ok = mapping_midi_commit();
+    } else if (g_map_ui.op == MAP_CLEAR) {
+        ok = input_clear(g_map_ui.ctx, g_map_ui.action, kb, msg, sizeof msg);
+    } else {
+        ok = input_assign(g_map_ui.ctx, g_map_ui.action, g_map_ui.layer, kb, g_map_ui.code, 1, msg, sizeof msg);
+    }
+    if (ok > 0) {
+        mapping_save();
+        ui_mapping_cancel_capture();
+        if (map_safe_mode()) ui_toast("Safe bindings: change is temporary");
+        else ui_toast("%s", msg[0] ? msg : "Mapping saved");
+    } else {
+        snprintf(g_map_ui.message, sizeof g_map_ui.message, "%s", msg[0] ? msg : "This edit cannot be applied");
+    }
+}
+
+static void map_sync_midi(void) {
+    MidiBind midi;
+    if (g_map_ui.stage != MAP_CAPTURE || g_map_ui.device != MAP_MIDI || !mapping_midi_pending(&midi)) return;
+    g_map_ui.stage = MAP_REVIEW;
+    for (int a = 1; a < NACT; a++) {
+        const MidiBind *old = &g_midi_map[a];
+        if (a == g_map_ui.action || old->type != midi.type || old->ch != midi.ch || old->num != midi.num) continue;
+        if (g_map_ui.message[0]) {
+            snprintf(g_map_ui.message, sizeof g_map_ui.message, "Replaces multiple MIDI bindings");
+            break;
+        }
+        snprintf(g_map_ui.message, sizeof g_map_ui.message, "Replaces: %s", action_name(a));
+    }
+}
+
+void ui_mapping_press(int b) {
+    map_sync_midi();
+    if (g_map_ui.stage != MAP_LIST) {
+        if (b == B_B || b == B_START) { ui_mapping_cancel_capture(); return; }
+        if (g_map_ui.stage == MAP_REVIEW) { if (b == B_A) map_finish(); return; }
+        if (g_map_ui.stage != MAP_SETUP) return;
+        int fields = map_setup_fields(), next = g_map_ui.field;
+        if (b == B_UP) g_map_ui.field = (next + fields - 1) % fields;
+        else if (b == B_DOWN) g_map_ui.field = (next + 1) % fields;
+        else if (b == B_LEFT || b == B_RIGHT) {
+            int dir = b == B_LEFT ? -1 : 1;
+            if (next == 0 && !(map_midi_action() && action_continuous(g_map_ui.action))) {
+                int n = map_midi_action() ? 3 : 2;
+                g_map_ui.device = (g_map_ui.device + n + dir) % n;
+                if (!map_can_choose_layer()) g_map_ui.layer = LAYER_PLAIN;
+                if (!map_can_choose_slot()) g_map_ui.slot = 0;
+            } else if (next == 1 && map_can_choose_layer()) {
+                int n = NLAYERS;
+                g_map_ui.layer = (g_map_ui.layer + n + dir) % n;
+            } else if (next == 1 + map_can_choose_layer() && map_can_choose_slot()) {
+                g_map_ui.slot = (g_map_ui.slot + 3 + dir) % 3;
+            }
+            g_map_ui.message[0] = 0;
+        } else if (b == B_A) {
+            if (next == fields - 1) map_begin_capture();
+            else g_map_ui.field++;
+        }
+        return;
+    }
+
+    int n = map_row_count(g_map_ui.ctx);
+    switch (b) {
+    case B_UP: g_ui.sub_sel = (g_ui.sub_sel + n - 1) % n; break;
+    case B_DOWN: g_ui.sub_sel = (g_ui.sub_sel + 1) % n; break;
+    case B_L1: g_ui.sub_sel = g_ui.sub_sel < 8 ? 0 : g_ui.sub_sel - 8; break;
+    case B_R1: g_ui.sub_sel = g_ui.sub_sel + 8 >= n ? n - 1 : g_ui.sub_sel + 8; break;
+    case B_LEFT: case B_RIGHT:
+        g_map_ui.ctx = (g_map_ui.ctx + IC_COUNT + (b == B_LEFT ? -1 : 1)) % IC_COUNT;
+        g_ui.sub_sel = 1; g_ui.sub_scroll = 0; break;
+    case B_A: case B_X: case B_Y:
+        g_map_ui.action = map_row_action(g_map_ui.ctx, g_ui.sub_sel);
+        g_map_ui.message[0] = 0;
+        if (!g_map_ui.action) {
+            if (b == B_A) { g_map_ui.op = MAP_RESTORE; g_map_ui.stage = MAP_REVIEW; }
+            break;
+        }
+        if (b == B_X && !map_midi_action()) break;
+        g_map_ui.op = b == B_Y ? MAP_CLEAR : MAP_ASSIGN;
+        g_map_ui.device = b == B_X || (map_midi_action() && action_continuous(g_map_ui.action)) ? MAP_MIDI
+                         : g_ui.kb_hints ? MAP_KEY : MAP_PAD;
+        g_map_ui.layer = LAYER_PLAIN;
+        g_map_ui.slot = 0;
+        if (map_can_choose_layer()) input_binding(g_map_ui.ctx, g_map_ui.action, g_map_ui.device == MAP_KEY, &g_map_ui.layer, NULL);
+        g_map_ui.field = 0; g_map_ui.stage = MAP_SETUP;
+        if (b == B_X) { g_map_ui.field = map_setup_fields() - 1; map_begin_capture(); }
+        break;
+    case B_B: case B_START: ui_mapping_cancel_capture(); g_ui.sub = 0; break;
+    }
+}
+
+static void map_panel(int hint_y) {
+    if (g_map_ui.stage == MAP_LIST) return;
+    MidiBind midi;
+    map_sync_midi();
+
+    const int x = 26, w = SCREEN_W - 2 * x, y = (hint_y - 320) / 2, fs = g_access_readable ? 22 : 19;
+    const Col fg = g_access_readable ? WHITE_ : TEXT;
+    char b[256], active[64], defaults[64], next[64], confirm[64], cancel[64];
+    const char *ok = action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_A), B_A);
+    const char *back = action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_B), B_B);
+    snprintf(confirm, sizeof confirm, "%s%s", ok, !strcmp(ok, "ENTER") ? "" : " / Enter");
+    snprintf(cancel, sizeof cancel, "%s / Esc", back);
+    col(g_access_readable ? BLACK_ : BG); fill(x, y, w, 320);
+    col(fg); frame(x, y, w, 320);
+    const char *title = g_map_ui.stage == MAP_SETUP ? "Choose input"
+                      : g_map_ui.stage == MAP_CAPTURE ? "Capture input" : "Review edit";
+    text(F_BOLD, 28, x + 18, y + 10, fg, title);
+    if (g_map_ui.op == MAP_RESTORE) {
+        text(F_SEMI, fs, x + 18, y + 62, fg, "Restore all default mappings?");
+        text_fit(F_SEMI, fs, x + 18, y + 96, w - 36, fg, "This replaces custom gamepad, keyboard and MIDI bindings.");
+    } else {
+        snprintf(b, sizeof b, "%s: %s", MAP_CONTEXT[g_map_ui.ctx], map_action_name(g_map_ui.ctx, g_map_ui.action));
+        text_fit(F_SEMI, fs, x + 18, y + 52, w - 36, fg, b);
+        map_binding_text(g_map_ui.ctx, g_map_ui.action, g_map_ui.device, 0, active, sizeof active);
+        map_binding_text(g_map_ui.ctx, g_map_ui.action, g_map_ui.device, 1, defaults, sizeof defaults);
+        snprintf(b, sizeof b, "Active: %s   /   Default: %s", active, defaults);
+        text_fit(F_SEMI, fs, x + 18, y + 86, w - 36, fg, b);
+        if (g_map_ui.stage == MAP_SETUP) {
+            const char *fields[4];
+            char dev[64], lay[64], slot[64];
+            int n = 0;
+            snprintf(dev, sizeof dev, "Device: < %s >", MAP_DEVICE[g_map_ui.device]); fields[n++] = dev;
+            if (map_can_choose_layer()) { snprintf(lay, sizeof lay, "Layer: < %s >", MAP_LAYER[g_map_ui.layer]); fields[n++] = lay; }
+            if (map_can_choose_slot()) {
+                static const char *const which[] = { "Learn a button", "Virtual L3 (Deck A)", "Virtual R3 (Deck B)" };
+                snprintf(slot, sizeof slot, "Input: < %s >", which[g_map_ui.slot]); fields[n++] = slot;
+            }
+            fields[n++] = g_map_ui.op == MAP_CLEAR ? "Review clearing binding" : "Continue";
+            for (int i = 0; i < n; i++) {
+                if (i == g_map_ui.field) text(F_BOLD, fs, x + 18, y + 127 + i * 32, fg, ">");
+                text(F_SEMI, fs, x + 40, y + 127 + i * 32, fg, fields[i]);
+            }
+            snprintf(b, sizeof b, "%s/%s choose   %s/%s change   %s continue",
+                     action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_UP), B_UP),
+                     action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_DOWN), B_DOWN),
+                     action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_LEFT), B_LEFT),
+                     action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_RIGHT), B_RIGHT), confirm);
+            text_fit(F_SEMI, fs, x + 18, y + 262, w - 36, fg, b);
+        } else if (g_map_ui.stage == MAP_CAPTURE) {
+            const char *prompt = g_map_ui.device == MAP_MIDI ? "Move or press a MIDI control"
+                               : g_map_ui.device == MAP_KEY ? "Press the keyboard key to assign" : "Press the gamepad button to assign";
+            text(F_BOLD, fs, x + 18, y + 132, fg, prompt);
+            snprintf(b, sizeof b, "%s%s%s. No time limit or chord.",
+                     MAP_DEVICE[g_map_ui.device], g_map_ui.device == MAP_MIDI ? "" : " / ",
+                     g_map_ui.device == MAP_MIDI ? "" : MAP_LAYER[g_map_ui.layer]);
+            text_fit(F_SEMI, fs, x + 18, y + 166, w - 36, fg, b);
+            if (g_map_ui.device == MAP_PAD) {
+                int c;
+                if (input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_B), 0, NULL, &c) ||
+                    input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_START), 0, NULL, &c)) {
+                    snprintf(b, sizeof b, "To cancel with the gamepad, press %s twice.", code_label(0, c));
+                    text_fit(F_SEMI, fs, x + 18, y + 208, w - 36, fg, b);
+                }
+            }
         } else {
-            snprintf(b, sizeof b, "Move a control on %s", md ? md : "your MIDI device");
-            text_c(F_SEMI, 20, SCREEN_W / 2, py + 64, LOOPC, b);
-            text_c(F_SEMI, 15, SCREEN_W / 2, py + 100, DIM, "a key / pad (note) or a fader / knob (CC)   \xC2\xB7   any pad button cancels");
+            if (g_map_ui.op == MAP_CLEAR) snprintf(next, sizeof next, "Unbound");
+            else if (g_map_ui.device == MAP_MIDI && mapping_midi_pending(&midi)) midi_bind_text(&midi, next, sizeof next);
+            else map_label(g_map_ui.layer, g_map_ui.device == MAP_KEY, g_map_ui.code, next, sizeof next);
+            snprintf(b, sizeof b, "%s: %s", MAP_DEVICE[g_map_ui.device], next);
+            text_fit(F_BOLD, fs, x + 18, y + 132, w - 36, fg, b);
+            snprintf(b, sizeof b, "%s applies the change", confirm);
+            text_fit(F_SEMI, fs, x + 18, y + 206, w - 36, fg, b);
         }
     }
+    if (g_map_ui.op == MAP_RESTORE) {
+        snprintf(b, sizeof b, "%s restores defaults", confirm);
+        text_fit(F_SEMI, fs, x + 18, y + 206, w - 36, fg, b);
+    }
+    if (g_map_ui.message[0]) text_fit(F_SEMI, fs, x + 18, y + 234, w - 36, fg, g_map_ui.message);
+    if (g_map_ui.stage == MAP_CAPTURE && g_map_ui.device == MAP_PAD) snprintf(b, sizeof b, "Esc cancels");
+    else if (g_map_ui.stage == MAP_CAPTURE && g_map_ui.device == MAP_KEY) {
+        int c;
+        if (input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_B), 0, NULL, &c) ||
+            input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_START), 0, NULL, &c))
+            snprintf(b, sizeof b, "Esc or gamepad %s cancels", code_label(0, c));
+        else snprintf(b, sizeof b, "Esc cancels");
+    } else snprintf(b, sizeof b, "%s cancels", cancel);
+    text_fit(F_SEMI, fs, x + 18, y + 288, w - 36, fg, b);
+}
+
+static void draw_mapping(void) {
+    char b[256], label[64];
+    const int big = g_access_readable, fs = big ? 22 : 18;
+    const Col fg = big ? WHITE_ : TEXT, muted = big ? WHITE_ : DIM;
+    backdrop();
+    if (big) { col(BLACK_); fill(0, 0, SCREEN_W, SCREEN_H); g_halo = 0; }
+    else surface(0, 0, SCREEN_W, 83);
+    text(F_BOLD, 25, 14, 6, fg, "CONTROL MAPPING");
+    const char *md = mapping_midi_device();
+    snprintf(b, sizeof b, "MIDI: %s", md ? md : "not connected");
+    text_fit(F_SEMI, fs, SCREEN_W / 2, 10, SCREEN_W / 2 - 14, muted, b);
+    snprintf(b, sizeof b, "Context: < %s >", MAP_CONTEXT[g_map_ui.ctx]);
+    text(F_BOLD, fs, 14, 40, fg, b);
+    int px = SCREEN_W * 44 / 100, kx = SCREEN_W * 63 / 100, mx = SCREEN_W * 82 / 100;
+    text(F_SEMI, fs, px, 56, muted, "Gamepad");
+    text(F_SEMI, fs, kx, 56, muted, "Keyboard");
+    text(F_SEMI, fs, mx, 56, muted, "MIDI");
+    int hint_y = SCREEN_H - hint_height(), bottom = hint_y - 24;
+    const int top = 88, row_h = big ? 46 : 38, n = map_row_count(g_map_ui.ctx);
+    int rows = (bottom - top) / row_h;
+    if (rows > n) rows = n;
+    list_window(g_ui.sub_sel, n, rows, &g_ui.sub_scroll);
+    for (int r = 0; r < rows; r++) {
+        int i = g_ui.sub_scroll + r, a = map_row_action(g_map_ui.ctx, i), y = top + r * row_h, sel = i == g_ui.sub_sel;
+        if (sel) {
+            if (big) { col(WHITE_); frame(0, y, SCREEN_W - 8, row_h - 2); }
+            else selbar(0, y, SCREEN_W - 8, row_h - 2);
+            col(fg); fill(0, y, 4, row_h - 2);
+        } else { col(LINE); fill(0, y + row_h - 2, SCREEN_W - 8, 1); }
+        int ty = y + (row_h - fs - 4) / 2;
+        if (!a) { text(F_BOLD, fs, 14, ty, fg, "Restore all default mappings"); continue; }
+        text_fit(F_SEMI, fs, 14, ty, px - 26, sel ? fg : muted, map_action_name(g_map_ui.ctx, a));
+        map_binding_text(g_map_ui.ctx, a, MAP_PAD, 0, label, sizeof label);
+        text_fit(F_SEMI, fs, px, ty, kx - px - 8, fg, label);
+        map_binding_text(g_map_ui.ctx, a, MAP_KEY, 0, label, sizeof label);
+        text_fit(F_SEMI, fs, kx, ty, mx - kx - 8, fg, label);
+        map_binding_text(g_map_ui.ctx, a, MAP_MIDI, 0, label, sizeof label);
+        text_fit(F_SEMI, fs, mx, ty, SCREEN_W - mx - 12, fg, label);
+    }
+    scrollbar(top, rows, row_h, n, g_ui.sub_scroll);
+    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   %s", g_ui.sub_sel + 1, n,
+             map_safe_mode() ? "Safe bindings: changes are temporary" : "Saved to data/mapping.conf");
+    text_c(F_SEMI, big ? 18 : 15, SCREEN_W / 2, bottom + 2, muted, b);
     draw_hints(hint_y);
+    if (ui_mapping_capturing()) {
+        text_flush();
+        map_panel(hint_y);
+    }
 }
 
 /* Settings > Gain & loudness: rows, then what each deck and the master are doing now */
 static void draw_gain(void) {
     char b[300];
-    backdrop();
-    surface(0, 0, SCREEN_W, 50);
-    text(F_BOLD, 24, 14, 10, TEXT, "GAIN & LOUDNESS");
+    nav_backdrop();
+    nav_head(50);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "GAIN & LOUDNESS");
     const int top = 56, panel = 92;
-    int avail = (SCREEN_H - 44 - 8 - panel - top) / NGAINROWS, row_h = avail > 40 ? 40 : avail < 26 ? 26 : avail;
-    int fs = row_h >= 34 ? 18 : 15;
+    const int bottom = SCREEN_H - hint_height();
+    int avail = (bottom - 8 - panel - top) / NGAINROWS, row_h = g_access_readable ? 40 : avail > 40 ? 40 : avail < 26 ? 26 : avail;
+    int fs = g_access_readable ? 22 : row_h >= 34 ? 18 : 15;
     /* short screens: the rows scroll above the readout */
-    int rows = (SCREEN_H - 44 - 8 - panel - top) / row_h; if (rows > NGAINROWS) rows = NGAINROWS;
+    int rows = (bottom - 8 - panel - top) / row_h; if (rows > NGAINROWS) rows = NGAINROWS;
     static int scroll; list_window(g_ui.sub_sel, NGAINROWS, rows, &scroll);
     for (int r = 0; r < rows; r++) {
         int i = scroll + r, y = top + r * row_h, sel = i == g_ui.sub_sel;
-        if (sel) { selbar(0, y, SCREEN_W, row_h - 2); col(TEXT); fill(0, y, 4, row_h - 2); }
+        if (sel) { nav_select(0, y, SCREEN_W, row_h - 2); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 2); }
         else { col(PANEL); fill(0, y + row_h - 2, SCREEN_W, 1); }
         if (i == 7 && r > 0) { col(LINE); fill(0, y - 1, SCREEN_W, 2); }  /* deck rows | master rows */
         int ty = y + (row_h - 2 - fs - 4) / 2;
-        text(F_SEMI, fs, 22, ty, sel ? TEXT : DIM, gain_row_name(i));
+        if (g_access_readable) text_fit(F_SEMI, fs, 22, ty, 280, WHITE_, gain_row_name(i));
+        else text(F_SEMI, fs, 22, ty, sel ? TEXT : DIM, gain_row_name(i));
         gain_row_value(i, b, sizeof b);
         float vx = SCREEN_W - 50, mw = SCREEN_W - 50 - 330;
         float w = text_w(F_BOLD, fs - 2, b); if (w > mw) w = mw;
-        text_fit(F_BOLD, fs - 2, (int)(vx - w), ty + 2, (int)mw, sel ? DECKC[0] : TEXT, b);
-        if (sel) { text(F_BOLD, fs, (int)(vx - w) - 22, ty, DIM, "<"); text(F_BOLD, fs, (int)vx + 14, ty, DIM, ">"); }
+        text_fit(F_BOLD, fs - 2, (int)(vx - w), ty + 2, (int)mw, nav_fg(sel ? DECKC[0] : TEXT), b);
+        if (sel) { text(F_BOLD, fs, (int)(vx - w) - 22, ty, nav_fg(DIM), "<"); text(F_BOLD, fs, (int)vx + 14, ty, nav_fg(DIM), ">"); }
     }
     if (rows < NGAINROWS) scrollbar(top, rows, row_h, NGAINROWS, scroll);
     int y = top + rows * row_h + 6;
-    surface(8, y, SCREEN_W - 16, SCREEN_H - 44 - y - 6);
+    if (!g_access_readable) surface(8, y, SCREEN_W - 16, bottom - y - 6);
     for (int k = 0; k < 2; k++) {
         const Deck *d = &g_eng.deck[k];
         const Track *t = d->track;
@@ -2397,45 +2923,51 @@ static void draw_gain(void) {
         else if (atomic_load(&((Track *)t)->loud_ok) != 1) snprintf(b, sizeof b, "DECK %c  measuring...   manual %+.1f dB", 'A' + k, d->trim_db);
         else snprintf(b, sizeof b, "DECK %c  track %.1f LUFS (whole %.1f, peak %.1f dBFS)   auto %+.1f   manual %+.1f   =  %+.1f dB",
                       'A' + k, t->lufs_top[1], t->lufs, t->peak_db, autogain_db(t), d->trim_db, autogain_db(t) + d->trim_db);
-        text_fit(F_SEMI, 15, 20, y + 6 + k * 22, SCREEN_W - 40, DECKC[k], b);
+        text_fit(F_SEMI, nav_size(15), 20, y + 6 + k * 22, SCREEN_W - 40, nav_fg(DECKC[k]), b);
     }
     if (g_eng.mg_lufs > -60) snprintf(b, sizeof b, "MASTER  now %.1f LUFS (3 s)   auto %+.1f   manual %+.1f dB", g_eng.mg_lufs, g_eng.mg_auto, g_eng.master_db);
     else snprintf(b, sizeof b, "MASTER  silent   auto %+.1f   manual %+.1f dB", g_eng.mg_auto, g_eng.master_db);
-    text_fit(F_SEMI, 15, 20, y + 50, SCREEN_W - 40, TEXT, b);
+    text_fit(F_SEMI, nav_size(15), 20, y + 50, SCREEN_W - 40, nav_fg(TEXT), b);
+    if (g_access_readable || !slot_unchanged(IC_GAIN, LAYER_PLAIN, B_UP) || !slot_unchanged(IC_GAIN, LAYER_PLAIN, B_DOWN) ||
+        !slot_unchanged(IC_GAIN, LAYER_PLAIN, B_LEFT) || !slot_unchanged(IC_GAIN, LAYER_PLAIN, B_RIGHT) ||
+        !slot_unchanged(IC_GAIN, LAYER_PLAIN, B_B)) draw_hints(bottom);
 }
 
 static void draw_audio(void) {
     char b[300];
-    backdrop();
-    surface(0, 0, SCREEN_W, 50);
-    text(F_BOLD, 24, 14, 10, TEXT, "AUDIO ROUTING & HEADPHONE CUE");
+    nav_backdrop();
+    nav_head(50);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "AUDIO ROUTING & HEADPHONE CUE");
     /* rows shrink on short screens so the status panel (~100 px) still fits */
-    const int top = 56, avail = (SCREEN_H - 44 - 8 - 100 - top) / NAUDIO, row_h = avail < 50 ? (avail < 36 ? 36 : avail) : 50;
+    const int top = 56, bottom = SCREEN_H - hint_height(), avail = (bottom - 8 - 100 - top) / NAUDIO;
+    const int row_h = avail < 50 ? (avail < 36 ? 36 : avail) : 50;
     for (int i = 0; i < NAUDIO; i++) {
         int y = top + i * row_h, sel = i == g_ui.sub_sel;
-        if (sel) { selbar(0, y, SCREEN_W, row_h - 3); col(TEXT); fill(0, y, 4, row_h - 3); }
+        if (sel) { nav_select(0, y, SCREEN_W, row_h - 3); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 3); }
         else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W, 1); }
         if (i == 3 || i == 4) { col(DECKC[i - 3]); fill(10, y + 10, 4, row_h - 23); }
         int ty = y + (row_h - 3 - 24) / 2;
-        text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, audio_row_name(i));
+        if (g_access_readable) text_fit(F_SEMI, nav_size(20), 22, ty, 250, WHITE_, audio_row_name(i));
+        else text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, audio_row_name(i));
         audio_row_value(i, b, sizeof b);
         float vx = SCREEN_W - 50;
-        text_fit(F_BOLD, 17, vx - text_w(F_BOLD, 17, b) < 300 ? 300 : vx - text_w(F_BOLD, 17, b), ty + 2, vx - 300, sel ? DECKC[0] : TEXT, b);
-        if (sel) { text(F_BOLD, 20, 278, ty, DIM, "<"); text(F_BOLD, 20, vx + 14, ty, DIM, ">"); }
+        float vw = text_w(F_BOLD, nav_size(17), b);
+        text_fit(F_BOLD, nav_size(17), vx - vw < 300 ? 300 : vx - vw, ty + 2, vx - 300, nav_fg(sel ? DECKC[0] : TEXT), b);
+        if (sel) { text(F_BOLD, nav_size(20), 278, ty, nav_fg(DIM), "<"); text(F_BOLD, nav_size(20), vx + 14, ty, nav_fg(DIM), ">"); }
     }
     /* what is actually open, and what the mode means */
     int y = top + NAUDIO * row_h + 8;
-    surface(8, y, SCREEN_W - 16, SCREEN_H - 44 - y - 8);
+    if (!g_access_readable) surface(8, y, SCREEN_W - 16, bottom - y - 8);
     if (g_eng.dev) snprintf(b, sizeof b, "Master now on: %s  \xC2\xB7  %d ch  \xC2\xB7  %d Hz", g_eng.dev_name[0] ? g_eng.dev_name : "system default", g_eng.out_channels, g_eng.rate);
     else snprintf(b, sizeof b, "No audio output open -- check log.txt");
-    text_fit(F_SEMI, 15, 20, y + 8, SCREEN_W - 40, g_eng.dev ? GOOD : BARC, b);
+    text_fit(F_SEMI, nav_size(15), 20, y + 8, SCREEN_W - 40, nav_fg(g_eng.dev ? GOOD : BARC), b);
     static const char *EXPL[NOUTMODES] = {
         "One output, as before. The headphone cue is not sent anywhere.",
         "One jack + a stereo-to-two-mono splitter: left = master (speakers), right = headphones.",
         "A 4-channel DJ interface on the OTG port: outputs 1-2 master, 3-4 headphones.",
         "Master on one output, headphones on another -- e.g. the jack and a USB DAC.",
     };
-    text_fit(F_SEMI, 15, 20, y + 30, SCREEN_W - 40, TEXT, EXPL[g_eng.out_mode]);
+    text_fit(F_SEMI, nav_size(15), 20, y + 30, SCREEN_W - 40, nav_fg(TEXT), EXPL[g_eng.out_mode]);
     if (g_eng.out_mode != OUT_STEREO) {
         /* what the headphones hear right now: master until a deck cue is pressed */
         const char *hear = !g_eng.pfl[0] && !g_eng.pfl[1] ? (g_eng.hp_auto ? "MASTER (no deck cue on)" : "nothing (no deck cue on)")
@@ -2443,7 +2975,7 @@ static void draw_audio(void) {
         if (g_eng.out_mode == OUT_TWO && !g_eng.cue_dev) snprintf(b, sizeof b, "Headphone output not open -- pick a second device above");
         else if (g_eng.out_mode == OUT_TWO) snprintf(b, sizeof b, "Headphones on %s  \xC2\xB7  hearing %s", g_eng.cue_name[0] ? g_eng.cue_name : "system default", hear);
         else snprintf(b, sizeof b, "Headphones hearing %s", hear);
-        text_fit(F_SEMI, 15, 20, y + 52, SCREEN_W - 40, g_eng.out_mode == OUT_TWO && !g_eng.cue_dev ? LOOPC : GOOD, b);
+        text_fit(F_SEMI, nav_size(15), 20, y + 52, SCREEN_W - 40, nav_fg(g_eng.out_mode == OUT_TWO && !g_eng.cue_dev ? LOOPC : GOOD), b);
     }
     static char devs[300]; static Uint32 devs_at;        /* the device list, refreshed once a second */
     if (!devs_at || SDL_GetTicks() - devs_at > 1000) {
@@ -2452,34 +2984,39 @@ static void draw_audio(void) {
         for (int k = 0; k < n && k < 3; k++) { const char *nm = SDL_GetAudioDeviceName(k, 0); if (nm) { strncat(devs, k ? ", " : ": ", sizeof devs - strlen(devs) - 1); strncat(devs, nm, sizeof devs - strlen(devs) - 1); } }
         devs_at = SDL_GetTicks();
     }
-    text_fit(F_SEMI, 13, 20, y + 76, SCREEN_W - 40, FAINT, devs);
-    draw_hints(SCREEN_H - 44);
+    text_fit(F_SEMI, nav_size(13), 20, y + 76, SCREEN_W - 40, nav_fg(FAINT), devs);
+    draw_hints(bottom);
 }
 
 /* ---- Stems and Layout pages: rows, then an info panel ----------------------------- */
 static void draw_rows_page(const char *title, int n, const char *(*name)(int), void (*value)(int, char *, size_t),
                            const char *const *info, int ninfo) {
     char b[300];
-    backdrop();
-    surface(0, 0, SCREEN_W, 50);
-    text(F_BOLD, 24, 14, 10, TEXT, title);
-    const int top = 56, row_h = SCREEN_H < 560 ? 40 : 50;
-    for (int i = 0; i < n; i++) {
-        int y = top + i * row_h, sel = i == g_ui.sub_sel;
-        if (sel) { selbar(0, y, SCREEN_W, row_h - 3); col(TEXT); fill(0, y, 4, row_h - 3); }
+    nav_backdrop();
+    nav_head(50);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), title);
+    const int top = 56, row_h = SCREEN_H < 560 ? 40 : 50, bottom = SCREEN_H - hint_height();
+    int rows = (bottom - top - 8) / row_h;
+    if (rows > n) rows = n;
+    list_window(g_ui.sub_sel, n, rows, &g_ui.sub_scroll);
+    for (int r = 0; r < rows; r++) {
+        int i = r + g_ui.sub_scroll, y = top + r * row_h, sel = i == g_ui.sub_sel;
+        if (sel) { nav_select(0, y, SCREEN_W, row_h - 3); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 3); }
         else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W, 1); }
         int ty = y + (row_h - 3 - 24) / 2;
-        text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, name(i));
         value(i, b, sizeof b);
-        float vx = SCREEN_W - 50, w = text_w(F_BOLD, 17, b);
-        text(F_BOLD, 17, vx - w, ty + 2, sel ? DECKC[0] : TEXT, b);
-        if (sel) { text(F_BOLD, 20, vx - w - 22, ty, DIM, "<"); text(F_BOLD, 20, vx + 14, ty, DIM, ">"); }
+        float vx = SCREEN_W - 50, w = text_w(F_BOLD, nav_size(17), b);
+        if (g_access_readable) text_fit(F_SEMI, nav_size(20), 22, ty, vx - w - 54, WHITE_, name(i));
+        else text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, name(i));
+        text(F_BOLD, nav_size(17), vx - w, ty + 2, nav_fg(sel ? DECKC[0] : TEXT), b);
+        if (sel) { text(F_BOLD, nav_size(20), vx - w - 22, ty, nav_fg(DIM), "<"); text(F_BOLD, nav_size(20), vx + 14, ty, nav_fg(DIM), ">"); }
     }
-    int y = top + n * row_h + 8;
-    surface(8, y, SCREEN_W - 16, SCREEN_H - 44 - y - 8);
-    for (int i = 0; i < ninfo && y + 8 + i * 22 + 18 < SCREEN_H - 52; i++)
-        text_fit(F_SEMI, 15, 20, y + 8 + i * 22, SCREEN_W - 40, i == 0 ? TEXT : DIM, info[i]);
-    draw_hints(SCREEN_H - 44);
+    scrollbar(top, rows, row_h, n, g_ui.sub_scroll);
+    int y = top + rows * row_h + 8;
+    if (!g_access_readable) surface(8, y, SCREEN_W - 16, bottom - y - 8);
+    for (int i = 0; i < ninfo && y + 8 + i * 22 + 18 < bottom - 8; i++)
+        text_fit(F_SEMI, nav_size(15), 20, y + 8 + i * 22, SCREEN_W - 40, nav_fg(i == 0 ? TEXT : DIM), info[i]);
+    draw_hints(bottom);
 }
 static void draw_stems_page(void) {
     static char mem[160], use[160];
@@ -2498,11 +3035,11 @@ static void draw_stems_page(void) {
 }
 static void draw_layout_page(void) {
     const char *info[] = {
-        "Only what the deck screen shows changes: hidden controls keep working from the pad and MIDI.",
-        "Hiding the hint lines gives the waveforms their room.",
-        "On a deck with stems, the stem faders take the EQ's place (the EQ still works if mapped).",
+        "One-shot: press the layer key, then an action. Press the layer key again to cancel.",
+        "Latched: press the layer key again to return to the plain layer.",
+        "Hiding the deck hints gives waveforms their room; focus and layer indicators stay visible.",
     };
-    draw_rows_page("LAYOUT", NLAYOUTROWS, layout_row_name, layout_row_value, info, 3);
+    draw_rows_page("LAYOUT & ACCESSIBILITY", NLAYOUTROWS + ACCESS_LAYOUT_ROWS, layout_row_name, layout_row_value, info, 3);
 }
 
 /* ---- credits (Settings > Credits) ----------------------------------------------
@@ -2545,27 +3082,32 @@ static const char *const CREDITS[] = {
 #define NCREDITS ((int)(sizeof CREDITS / sizeof CREDITS[0]))
 
 static void draw_credits(void) {
-    backdrop();
-    surface(0, 0, SCREEN_W, 48);
-    text(F_BOLD, 24, 14, 10, TEXT, "CREDITS");
-    const int top = 64, bottom = SCREEN_H - 52, lh = 30;
+    nav_backdrop();
+    nav_head(48);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "CREDITS");
+    const int top = 64, bottom = SCREEN_H - hint_height() - 8, lh = g_access_readable ? 34 : 30;
     int rows = (bottom - top) / lh, maxs = NCREDITS - rows; if (maxs < 0) maxs = 0;
     if (g_ui.sub_scroll > maxs) g_ui.sub_scroll = maxs;
     for (int i = 0; i < rows && g_ui.sub_scroll + i < NCREDITS; i++) {
         const char *c = CREDITS[g_ui.sub_scroll + i];
         int y = top + i * lh;
         switch (c[0]) {
-        case 'T': text(F_BOLD, 24, 22, y, TEXT, c + 1); break;
-        case 'H': if (c[1]) { text(F_BOLD, 15, 22, y + 8, LOOPC, c + 1); col(LINE); fill(22, y + 27, SCREEN_W - 44, 1); } break;
-        case 'L': text(F_SEMI, 20, 22, y + 2, TEXT, c + 1); break;
-        default:  text_fit(F_SEMI, 15, 34, y + 5, SCREEN_W - 56, DIM, c + 1); break;
+        case 'T': text(F_BOLD, nav_size(24), 22, y, nav_fg(TEXT), c + 1); break;
+        case 'H': if (c[1]) { text(F_BOLD, nav_size(15), 22, y + 8, nav_fg(LOOPC), c + 1); col(LINE); fill(22, y + lh - 3, SCREEN_W - 44, 1); } break;
+        case 'L': text(F_SEMI, nav_size(20), 22, y + 2, nav_fg(TEXT), c + 1); break;
+        default:  text_fit(F_SEMI, nav_size(15), 34, y + 5, SCREEN_W - 56, nav_fg(DIM), c + 1); break;
         }
     }
     if (maxs > 0) {
         int th = rows * lh, bh = th * rows / NCREDITS, by = top + (th - bh) * g_ui.sub_scroll / maxs;
         col(LINE); fill(SCREEN_W - 6, top, 4, th); col(DIM); fill(SCREEN_W - 6, by, 4, bh);
     }
-    draw_hints(SCREEN_H - 44);
+    draw_hints(SCREEN_H - hint_height());
+}
+
+int ui_settings_rows(void) {
+    return NSETTINGS + (g_single_stick || g_access_readable || g_access_toast_ms != 1600 ||
+                        g_access_repeat != ACCESS_REPEAT_NORMAL || g_access_layer_mode != ACCESS_LAYER_HOLD);
 }
 
 static void draw_settings(void) {
@@ -2575,36 +3117,45 @@ static void draw_settings(void) {
     if (g_ui.sub == 5) { draw_stems_page(); return; }
     if (g_ui.sub == 6) { draw_layout_page(); return; }
     if (g_ui.sub == 3) { draw_credits(); return; }
-    backdrop();
-    surface(0, 0, SCREEN_W, 50);
-    text(F_BOLD, 24, 14, 10, TEXT, "SETTINGS");
-    text_r(F_SEMI, 15, SCREEN_W - 14, 16, DIM, "decks4all " OD2_VERSION);
+    nav_backdrop();
+    nav_head(50);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "SETTINGS");
+    text_r(F_SEMI, nav_size(15), SCREEN_W - 14, 16, nav_fg(DIM), "decks4all " OD2_VERSION);
     /* A scrolling list: the visible row count comes from the screen height,
      * so other resolutions only change how many rows show at once. */
-    const int top = 56, row_h = 52, hint_y = SCREEN_H - 44, bottom = hint_y - 22;
-    int rows = (bottom - top) / row_h; if (rows < 1) rows = 1; if (rows > NSETTINGS) rows = NSETTINGS;
+    const int top = 56, row_h = 52, hint_y = SCREEN_H - hint_height(), bottom = hint_y - 22, n = ui_settings_rows();
+    int rows = (bottom - top) / row_h; if (rows < 1) rows = 1; if (rows > n) rows = n;
+    if (g_ui.set_sel >= n) g_ui.set_sel = n - 1;
     if (g_ui.set_sel < g_ui.set_scroll) g_ui.set_scroll = g_ui.set_sel;
     if (g_ui.set_sel >= g_ui.set_scroll + rows) g_ui.set_scroll = g_ui.set_sel - rows + 1;
-    if (g_ui.set_scroll > NSETTINGS - rows) g_ui.set_scroll = NSETTINGS - rows;
+    if (g_ui.set_scroll > n - rows) g_ui.set_scroll = n - rows;
     if (g_ui.set_scroll < 0) g_ui.set_scroll = 0;
     char b[64];
     for (int r = 0; r < rows; r++) {
         int i = g_ui.set_scroll + r;
         int y = top + r * row_h, sel = i == g_ui.set_sel;
-        if (sel) { selbar(0, y, SCREEN_W, row_h - 3); col(TEXT); fill(0, y, 4, row_h - 3); }
+        if (sel) { nav_select(0, y, SCREEN_W, row_h - 3); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 3); }
         else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W, 1); }
         int fxrow = i >= SET_FX_AU && i <= SET_FX_BD;
         if (fxrow) {                                    /* FX rows: deck colour tab */
             col(DECKC[(i - SET_FX_AU) / 2]); fill(10, y + 10, 4, row_h - 23);
         }
         int ty = y + (row_h - 3 - 24) / 2;
-        text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, settings_name(i));
-        settings_value(i, b, sizeof b);
-        float vw = text_w(F_BOLD, 20, b);
-        Col vc = sel ? DECKC[fxrow ? (i - SET_FX_AU) / 2 : 0] : TEXT;
+        if (i == NSETTINGS) {
+            text(F_SEMI, nav_size(20), 22, ty, nav_fg(sel ? TEXT : DIM), "Quit decks4all");
+            snprintf(b, sizeof b, "%s to quit", action_label(IC_SETTINGS, IA_UI(LAYER_PLAIN, B_A), B_A));
+        } else settings_value(i, b, sizeof b);
+        float vw = text_w(F_BOLD, nav_size(20), b);
+        Col vc = nav_fg(sel ? DECKC[fxrow ? (i - SET_FX_AU) / 2 : 0] : TEXT);
         int vx = SCREEN_W - 50;
-        text_r(F_BOLD, 20, vx, ty, vc, b);
-        if (sel) { text(F_BOLD, 20, vx - vw - 26, ty, DIM, "<"); text(F_BOLD, 20, vx + 14, ty, DIM, ">"); }
+        if (i < NSETTINGS) {
+            if (g_access_readable) {
+                float bound = i == SET_PALETTE || i == SET_WAVE || i == SET_XCURVE ? 300 : vx - vw - 34;
+                text_fit(F_SEMI, nav_size(20), 22, ty, bound - 22, WHITE_, settings_name(i));
+            } else text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, settings_name(i));
+        }
+        text_r(F_BOLD, nav_size(20), vx, ty, vc, b);
+        if (sel && i < NSETTINGS) { text(F_BOLD, nav_size(20), vx - vw - 26, ty, nav_fg(DIM), "<"); text(F_BOLD, nav_size(20), vx + 14, ty, nav_fg(DIM), ">"); }
         if (i == SET_PALETTE || i == SET_WAVE) {        /* swatches: decks + background + panel / the three bands */
             Col sw[4] = { DECKC[0], DECKC[1], BG, PANEL }, ww[3] = { W_LOW, W_MID, W_HIGH };
             int n = i == SET_PALETTE ? 4 : 3;
@@ -2619,14 +3170,14 @@ static void draw_settings(void) {
         if (i == SET_MAPPING || i == SET_AUDIO || i == SET_CREDITS || i == SET_GAIN) { col(LINE); fill(10, y + 10, 4, row_h - 23); }
     }
     /* scrollbar + position */
-    if (NSETTINGS > rows) {
-        int th = rows * row_h - 3, bh = th * rows / NSETTINGS;
-        int by = top + (th - bh) * g_ui.set_scroll / (NSETTINGS - rows);
+    if (n > rows) {
+        int th = rows * row_h - 3, bh = th * rows / n;
+        int by = top + (th - bh) * g_ui.set_scroll / (n - rows);
         col(LINE); fill(SCREEN_W - 6, top, 4, th);
         col(DIM); fill(SCREEN_W - 6, by, 4, bh);
     }
-    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   saved to data/settings.conf", g_ui.set_sel + 1, NSETTINGS);
-    text_c(F_SEMI, 13, SCREEN_W / 2, bottom + 3, FAINT, b);
+    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   saved to data/settings.conf", g_ui.set_sel + 1, n);
+    text_c(F_SEMI, nav_size(13), SCREEN_W / 2, bottom + 3, nav_fg(FAINT), b);
     draw_hints(hint_y);
 }
 
@@ -2639,9 +3190,11 @@ void ui_draw(SDL_Renderer *r) {
         const Deck *d = &g_eng.deck[k];
         g_disp[k] = d->track ? deck_display_pos(k, now) / d->track->rate : 0;
     }
-    if (g_set.lay_hints != g_hints_on) {           /* Settings > Layout: the waveforms take the room */
+    if (g_set.lay_hints != g_hints_on || g_hint_reserve != hint_height() + 2) {
         g_hints_on = g_set.lay_hints;
-        g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? 46 : 0)) / 2;
+        g_hint_reserve = hint_height() + 2;
+        g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? g_hint_reserve : 0)) / 2;
+        g_edwave_h = g_compact ? SCREEN_H - 112 - hint_height() - 46 : 270 + (SCREEN_H - 720) - (hint_height() - 44);
         textures_reset();
     }
     col(BG); SDL_RenderClear(R);
@@ -2663,14 +3216,19 @@ void ui_draw(SDL_Renderer *r) {
         draw_header(&g_eng.deck[1], yo + 34);
         draw_mixer(yo + 34 + HDR_H + 4);
         if (g_hints_on) draw_hints(yo + 34 + HDR_H + 4 + MIX_H + 2);
+        access_status(8, (g_single_stick && g_stick_focus ? yb : wy) + 24, 1, 0);
     }
     text_flush();                                   /* everything above lies over text */
-    if (g_ui.toast[0] && SDL_GetTicks() < g_ui.toast_until) {
-        float w = text_w(F_SEMI, 20, g_ui.toast) + 40;
+    if (g_ui.toast[0] && SDL_TICKS_PASSED(g_ui.toast_until, SDL_GetTicks()) &&
+        !(g_ui.settings && g_ui.sub == 1 && ui_mapping_capturing())) {
+        int fs = nav_size(20);
+        float w = text_w(F_SEMI, fs, g_ui.toast) + 40;
+        if (w > SCREEN_W - 16) w = SCREEN_W - 16;
         int x = (int)((SCREEN_W - w) / 2), y = HDR_H + 38 + WAVE_H - 10;   /* over the phase row (252 at 720) */
-        cola(PANEL, 240); fill(x, y, (int)w, 50);
-        col(LINE); frame(x, y, (int)w, 50);
-        text_c(F_SEMI, 20, SCREEN_W / 2, y + 12, TEXT, g_ui.toast);
+        cola(g_access_readable ? BLACK_ : PANEL, g_access_readable ? 255 : 240); fill(x, y, (int)w, 50);
+        col(nav_fg(LINE)); frame(x, y, (int)w, 50);
+        if (w < SCREEN_W - 16) text_c(F_SEMI, fs, SCREEN_W / 2, y + 12, nav_fg(TEXT), g_ui.toast);
+        else text_fit(F_SEMI, fs, x + 20, y + 12, w - 40, nav_fg(TEXT), g_ui.toast);
     }
     text_flush();
     if (g_ui.show_pad_debug && g_ui.pad_debug[0]) {

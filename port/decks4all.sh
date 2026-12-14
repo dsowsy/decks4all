@@ -17,6 +17,14 @@ cd "$GAMEDIR"
 echo "== decks4all launcher == $(date)  uptime $(cut -d. -f1 /proc/uptime)s"
 echo "CFW=${CFW_NAME} ${CFW_VERSION} device=${DEVICE_NAME} panel=${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
 
+# Match the model, not the panel: the RG40XX H has two sticks at 640x480.
+case "${DEVICE_NAME,,}" in
+  rg40xx-v|rg40xxv|'rg40xx v'|'anbernic rg40xx v'|'anbernic rg40xx-v'|'anbernic rg40xxv')
+    export OD2_STICK_LAYOUT="${OD2_STICK_LAYOUT:-single}"
+    if [[ "${CFW_NAME,,}" = knulli ]]; then export OD2_PAD="${OD2_PAD:-gc}"; fi
+    ;;
+esac
+
 # Pad: read the pad natively by PHYSICAL position, using ROCKNIX's own map.
 # Labels are Nintendo-style: A = east, B = south, X = north, Y = west.
 for p in SOUTH EAST NORTH WEST SELECT START DPAD_UP:UP DPAD_DOWN:DOWN DPAD_LEFT:LEFT DPAD_RIGHT:RIGHT TL:L1 TR:R1 TL2:L2 TR2:R2 THUMBL:L3 THUMBR:R3; do
@@ -25,6 +33,7 @@ for p in SOUTH EAST NORTH WEST SELECT START DPAD_UP:UP DPAD_DOWN:DOWN DPAD_LEFT:
   [ -n "$v" ] && export "OD2_BTN_${dst}=$v"
 done
 [ -f "$GAMEDIR/pad.conf" ] && { set -a; . "$GAMEDIR/pad.conf"; set +a; }
+echo "input: sticks=${OD2_STICK_LAYOUT:-dual} pad=${OD2_PAD:-auto}"
 
 export OD2_MUSIC="${OD2_MUSIC:-/$directory/music}"
 export OD2_DATA="$GAMEDIR/data"

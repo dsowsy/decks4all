@@ -1,14 +1,6 @@
 /* decks4all -- Copyright (C) 2026 Kim Schultz (@kimschultz.jpg, kimschultz.com.br)
  * SPDX-License-Identifier: GPL-3.0-or-later -- see LICENSE */
-/* Button & MIDI mapping for the deck screen.
- *
- * Every deck-screen function is an action; pad buttons point at actions on
- * three layers (plain, SELECT held, START held), and any action can also take
- * one MIDI note or CC. The default table is the original fixed layout plus
- * the stems on the START layer. Things stay fixed so the app can never lock
- * you out: SELECT and START are the layer keys, SELECT + START quits, and
- * BROWSE always keeps a pad button. START's own action (BROWSE by default)
- * happens when START is let go without another button.
+/* Bindings for pad buttons, keyboard keys and Deck MIDI.
  *
  * MIDI bytes come from the platform backend in plat.c (ALSA raw MIDI on
  * Linux, WinMM on Windows, CoreMIDI on macOS) and are parsed here, once per
@@ -16,8 +8,10 @@
  * two seconds.
  */
 #define _GNU_SOURCE
-#include "od2.h"
+#include "input.h"
 #include "plat.h"
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +22,7 @@ const char *LAYER_PREFIX[NLAYERS] = { "", "SELECT + ", "START + " };
 MidiBind g_midi_map[NACT];
 float    g_midi_fx[2];
 static char g_path[1100];
+static int g_safe_bindings;
 
 static const struct { const char *key, *name; int deck, cont; } ACT[NACT] = {
     [ACT_NONE]         = { "NONE", "--", -1, 0 },
@@ -123,17 +118,162 @@ const char *action_name(int a) { return a > 0 && a < NACT ? ACT[a].name : "--"; 
 int action_deck(int a) { return a > 0 && a < NACT ? ACT[a].deck : -1; }
 int action_continuous(int a) { return a > 0 && a < NACT ? ACT[a].cont : 0; }
 
-/* the original fixed layout, plus the stems while START is held */
-static void start_layer_defaults(void) {
-    int *t = g_pad_map[LAYER_START];
+static const char *LAYERS[NLAYERS] = { "plain", "select", "start" };
+static const char *CONTEXTS[IC_COUNT] = {
+    "deck", "browse", "settings", "mapping", "audio", "credits",
+    "gain", "stems", "layout", "editor"
+};
+static const SDL_Keycode LEGACY_KEYS[B_COUNT] = {
+    [B_A] = SDLK_l, [B_B] = SDLK_k, [B_X] = SDLK_s, [B_Y] = SDLK_a,
+    [B_L1] = SDLK_q, [B_R1] = SDLK_o, [B_L2] = SDLK_w, [B_R2] = SDLK_p,
+    [B_SELECT] = SDLK_LSHIFT, [B_START] = SDLK_RETURN, [B_L3] = SDLK_z, [B_R3] = SDLK_m,
+    [B_UP] = SDLK_UP, [B_DOWN] = SDLK_DOWN, [B_LEFT] = SDLK_LEFT, [B_RIGHT] = SDLK_RIGHT
+};
+static const struct { const char *key, *name; } EXTRA[IA_COUNT - IA_FOCUS] = {
+    [IA_FOCUS - IA_FOCUS] = { "FOCUS", "Switch stick focus" },
+    [IA_SCRUB - IA_FOCUS] = { "SCRUB", "Toggle coarse/fine scrub" },
+    [IA_SELECT_LAYER - IA_FOCUS] = { "SELECT_LAYER", "Activate SELECT layer" },
+    [IA_START_LAYER - IA_FOCUS] = { "START_LAYER", "Activate START layer" },
+    [IA_QUIT - IA_FOCUS] = { "QUIT", "Quit decks4all" },
+    [IA_JOG_LEFT - IA_FOCUS] = { "JOG_LEFT", "Focused deck: jog left" },
+    [IA_JOG_RIGHT - IA_FOCUS] = { "JOG_RIGHT", "Focused deck: jog right" },
+    [IA_TEMPO_DOWN - IA_FOCUS] = { "TEMPO_DOWN", "Focused deck: tempo down" },
+    [IA_TEMPO_UP - IA_FOCUS] = { "TEMPO_UP", "Focused deck: tempo up" },
+    [IA_VOL_DOWN - IA_FOCUS] = { "VOL_DOWN", "Focused deck: volume down" },
+    [IA_VOL_UP - IA_FOCUS] = { "VOL_UP", "Focused deck: volume up" },
+    [IA_FX_DOWN - IA_FOCUS] = { "FX_DOWN", "Focused deck: FX down" },
+    [IA_FX_UP - IA_FOCUS] = { "FX_UP", "Focused deck: FX up" },
+    [IA_SEEK_BACK - IA_FOCUS] = { "SEEK_BACK", "Scrub step backward" },
+    [IA_SEEK_FWD - IA_FOCUS] = { "SEEK_FWD", "Scrub step forward" },
+    [IA_FX_LOCK_UP - IA_FOCUS] = { "FX_LOCK_UP", "Focused deck: toggle up FX lock" },
+    [IA_FX_LOCK_DOWN - IA_FOCUS] = { "FX_LOCK_DOWN", "Focused deck: toggle down FX lock" },
+    [IA_BACKSPIN - IA_FOCUS] = { "BACKSPIN", "Focused deck: backspin" },
+};
+
+typedef struct { int action; const char *name; } MenuAction;
+#define P(button, name) { IA_UI(LAYER_PLAIN, B_##button), name }
+#define S(button, name) { IA_UI(LAYER_SELECT, B_##button), name }
+#define NAV_ROWS P(UP, "Previous row"), P(DOWN, "Next row")
+#define ROWS_NAV NAV_ROWS, P(LEFT, "Previous value"), P(RIGHT, "Next value"), P(A, "Confirm"), \
+                 P(B, "Back"), P(START, "Back (alternate)")
+#define MODIFIERS { IA_SELECT_LAYER, NULL }, { IA_START_LAYER, NULL }
+static const MenuAction BROWSE[] = {
+    NAV_ROWS, P(L1, "Page up"), P(R1, "Page down"), P(LEFT, "Parent folder"), P(RIGHT, "Enter folder"),
+    P(Y, "Load Deck A / enter folder"), P(B, "Load Deck B / enter folder"),
+    P(X, "Play/pause Deck A"), P(A, "Play/pause Deck B"), P(R2, "Open Settings"),
+    P(L2, "Open Grid Editor"), P(START, "Return to Decks"),
+    S(UP, "Previous sort order"), S(DOWN, "Next sort order"), MODIFIERS, { 0, NULL }
+};
+static const MenuAction SETTINGS[] = {
+    ROWS_NAV, P(R2, "Back to Browse (alternate)"), MODIFIERS, { IA_QUIT, NULL }, { 0, NULL }
+};
+static const MenuAction MAPPING[] = {
+    NAV_ROWS, P(L1, "Page up"), P(R1, "Page down"), P(LEFT, "Previous context"),
+    P(RIGHT, "Next context"), P(A, "Learn / confirm"), P(X, "MIDI learn"),
+    P(Y, "Choose device / clear"), P(B, "Cancel / back"), P(START, "Cancel / back (alternate)"),
+    MODIFIERS, { 0, NULL }
+};
+static const MenuAction ROWS[] = { ROWS_NAV, MODIFIERS, { 0, NULL } };
+static const MenuAction CREDITS[] = {
+    P(UP, "Scroll up"), P(DOWN, "Scroll down"), P(B, "Back"),
+    P(A, "Back (alternate)"), P(START, "Back (alternate)"), MODIFIERS, { 0, NULL }
+};
+static const MenuAction EDITOR[] = {
+    P(START, "Play / pause preview"), P(B, "Close Grid Editor"), P(A, "Set downbeat"),
+    P(Y, "Beat at playhead"), P(X, "Toggle metronome"), P(LEFT, "Shift grid earlier"),
+    P(RIGHT, "Shift grid later"), P(UP, "Raise BPM"), P(DOWN, "Lower BPM"),
+    P(L1, "Seek back 4 beats"), P(R1, "Seek forward 4 beats"),
+    P(L2, "Seek back 64 beats"), P(R2, "Seek forward 64 beats"),
+    S(L2, "Halve BPM"), S(R2, "Double BPM"), S(A, "Round BPM"),
+    S(B, "Revert grid"), S(X, "Automatic grid"), S(Y, "Snap to hit"),
+    S(UP, "Zoom in"), S(DOWN, "Zoom out"),
+    MODIFIERS, { IA_SCRUB, NULL }, { IA_SEEK_BACK, NULL }, { IA_SEEK_FWD, NULL },
+    { 0, NULL }
+};
+#undef MODIFIERS
+#undef ROWS_NAV
+#undef NAV_ROWS
+#undef P
+#undef S
+
+static const MenuAction *const MENU[IC_COUNT] = {
+    [IC_BROWSE] = BROWSE, [IC_SETTINGS] = SETTINGS, [IC_MAPPING] = MAPPING,
+    [IC_AUDIO] = ROWS, [IC_CREDITS] = CREDITS, [IC_GAIN] = ROWS,
+    [IC_STEMS] = ROWS, [IC_LAYOUT] = ROWS, [IC_EDITOR] = EDITOR
+};
+
+typedef struct { int layer, code; } KeyBinding;  /* code 0 = inherit; -1 = explicitly clear */
+static KeyBinding g_key[IC_COUNT][IA_COUNT];
+static int g_menu_pad[IC_COUNT][NLAYERS][B_COUNT];
+enum { AXIS_DEADZONE = 3 };
+static const char *AXIS_NAMES[] = { "swap", "invert_x", "invert_y", "deadzone", "enabled" };
+static int g_axis[] = { -1, -1, -1, -1, -1 };         /* unset: inherit pad.conf / environment */
+#define AXIS_COUNT ((int)(sizeof g_axis / sizeof *g_axis))
+/* Deck keeps legacy START's standalone action in g_pad_map, even when the
+ * physical button is also the default START layer key. */
+static int g_default_select, g_default_start;
+static unsigned g_input_revision;
+
+static int valid_context(InputContext ctx) { return ctx >= IC_DECK && ctx < IC_COUNT; }
+static int valid_layer(int layer) { return layer >= LAYER_PLAIN && layer < NLAYERS; }
+static int valid_button(int code) { return code >= 0 && code < B_COUNT; }
+static int valid_key(int code) { return code > SDLK_UNKNOWN && code != SDLK_ESCAPE && code != SDLK_F11; }
+static int ui_action(int action) { return action > 0 && action <= NLAYERS * B_COUNT; }
+
+static int deck_action(int action) {
+    return (action > 0 && action < NACT && !action_continuous(action)) ||
+           action == IA_FOCUS || (action >= IA_SELECT_LAYER && action <= IA_FX_UP) ||
+           (action >= IA_FX_LOCK_UP && action <= IA_BACKSPIN);
+}
+
+static const MenuAction *menu_action(InputContext ctx, int action) {
+    if (!valid_context(ctx) || ctx == IC_DECK || !action) return NULL;
+    for (const MenuAction *r = MENU[ctx]; r->action; r++)
+        if (r->action == action) return r;
+    return NULL;
+}
+
+static int valid_action(InputContext ctx, int action) {
+    return ctx == IC_DECK ? deck_action(action) : menu_action(ctx, action) != NULL;
+}
+
+const char *input_action_name(InputContext ctx, int action) {
+    if (!valid_action(ctx, action)) return "--";
+    if (action >= IA_FOCUS) return EXTRA[action - IA_FOCUS].name;
+    return ctx == IC_DECK ? action_name(action) : menu_action(ctx, action)->name;
+}
+
+int input_action_at(InputContext ctx, int row) {
+    if (!valid_context(ctx) || row < 0) return 0;
+    if (ctx == IC_DECK) {
+        for (int a = 1; a < IA_COUNT; a++)
+            if (deck_action(a) && row-- == 0) return a;
+    } else {
+        for (const MenuAction *r = MENU[ctx]; r->action; r++)
+            if (row-- == 0) return r->action;
+    }
+    return 0;
+}
+
+static void menu_defaults(int table[IC_COUNT][NLAYERS][B_COUNT]) {
+    memset(table, 0, sizeof g_menu_pad);
+    for (int c = IC_BROWSE; c < IC_COUNT; c++)
+        for (const MenuAction *r = MENU[c]; r->action; r++)
+            if (ui_action(r->action)) {
+                int slot = r->action - 1;
+                table[c][slot / B_COUNT][slot % B_COUNT] = r->action;
+            }
+    table[IC_BROWSE][LAYER_PLAIN][B_SELECT] = IA_SELECT_LAYER;
+    table[IC_EDITOR][LAYER_PLAIN][B_SELECT] = IA_SELECT_LAYER;
+}
+
+/* The original fixed layout, plus the stems while START is held. */
+static void deck_defaults(int table[NLAYERS][B_COUNT]) {
+    memset(table, 0, sizeof g_pad_map);
+    int *p = table[LAYER_PLAIN], *s = table[LAYER_SELECT], *t = table[LAYER_START];
     t[B_Y] = ACT_A_STEM_VOC; t[B_X] = ACT_A_STEM_DRM; t[B_L1] = ACT_A_STEM_BAS; t[B_L2] = ACT_A_STEM_INS;
     t[B_B] = ACT_B_STEM_VOC; t[B_A] = ACT_B_STEM_DRM; t[B_R1] = ACT_B_STEM_BAS; t[B_R2] = ACT_B_STEM_INS;
     t[B_L3] = ACT_A_STEMS_ALL; t[B_R3] = ACT_B_STEMS_ALL;
-}
-void mapping_defaults(void) {
-    memset(g_pad_map, 0, sizeof g_pad_map);
-    int *p = g_pad_map[0], *s = g_pad_map[1];
-    start_layer_defaults();
     p[B_Y] = ACT_A_CUE;  p[B_X] = ACT_A_PLAY;  p[B_B] = ACT_B_CUE;  p[B_A] = ACT_B_PLAY;
     p[B_L1] = ACT_A_SYNC; p[B_R1] = ACT_B_SYNC; p[B_L2] = ACT_A_LOOP; p[B_R2] = ACT_B_LOOP;
     p[B_LEFT] = ACT_XF_LEFT; p[B_RIGHT] = ACT_XF_RIGHT; p[B_UP] = ACT_ZOOM_IN; p[B_DOWN] = ACT_ZOOM_OUT;
@@ -142,7 +282,303 @@ void mapping_defaults(void) {
     s[B_L1] = ACT_A_LOOP_X2; s[B_L2] = ACT_A_LOOP_HALF; s[B_R1] = ACT_B_LOOP_X2; s[B_R2] = ACT_B_LOOP_HALF;
     s[B_LEFT] = ACT_XF_A; s[B_RIGHT] = ACT_XF_B; s[B_DOWN] = ACT_XF_CENTRE; s[B_UP] = ACT_QUANTIZE;
     s[B_L3] = ACT_A_TEMPO0; s[B_R3] = ACT_B_TEMPO0;
+}
+
+void input_reset(void) {
+    deck_defaults(g_pad_map);
+    g_default_select = g_default_start = 1;
+    menu_defaults(g_menu_pad);
+    memset(g_key, 0, sizeof g_key);
+    for (int i = 0; i < AXIS_COUNT; i++) g_axis[i] = -1;
+    g_input_revision++;
+}
+
+unsigned input_revision(void) { return g_input_revision; }
+
+void mapping_defaults(void) {
+    input_reset();
     memset(g_midi_map, 0, sizeof g_midi_map);
+    mapping_midi_learn(-1);
+}
+
+int input_legacy_button(SDL_Keycode key) {
+    for (int b = 0; b < B_COUNT; b++) if (LEGACY_KEYS[b] == key) return b;
+    return -1;
+}
+
+const char *input_label(int keyboard, int code) {
+    if (!keyboard) return valid_button(code) ? BNAME[code] : "--";
+    const char *name = valid_key(code) ? SDL_GetKeyName((SDL_Keycode)code) : "";
+    return *name ? name : "--";
+}
+
+static int *pad_slot(InputContext ctx, int layer, int code) {
+    return ctx == IC_DECK ? &g_pad_map[layer][code] : &g_menu_pad[ctx][layer][code];
+}
+
+static int pad_exact(InputContext ctx, int layer, int code) {
+    int action = *pad_slot(ctx, layer, code);
+    if (ctx == IC_DECK && layer == LAYER_PLAIN) {
+        if (code == B_SELECT && g_default_select) return IA_SELECT_LAYER;
+        if (code == B_START && g_default_start && !action) return IA_START_LAYER;
+    }
+    return action;
+}
+
+static int key_explicit(InputContext ctx, int layer, int code) {
+    for (int action = 1; action < IA_COUNT; action++)
+        if (g_key[ctx][action].code == code && g_key[ctx][action].layer == layer) return action;
+    return 0;
+}
+
+static int binding_exact(InputContext ctx, int layer, int keyboard, int code) {
+    if (!keyboard) return pad_exact(ctx, layer, code);
+    int action = key_explicit(ctx, layer, code);
+    if (action) return action;
+    int b = input_legacy_button((SDL_Keycode)code);
+    if (b < 0) return 0;
+    action = pad_exact(ctx, layer, b);
+    if (action && g_key[ctx][action].code == 0) return action;
+    if (ctx == IC_DECK && layer == LAYER_PLAIN && b == B_START && g_default_start &&
+        g_key[ctx][IA_START_LAYER].code == 0) return IA_START_LAYER;
+    return 0;
+}
+
+int input_lookup(InputContext ctx, int layer, int keyboard, int code) {
+    if (!valid_context(ctx) || !valid_layer(layer) ||
+        !(keyboard ? valid_key(code) : valid_button(code))) return 0;
+    int action = binding_exact(ctx, layer, keyboard, code);
+    if (!action && layer != LAYER_PLAIN && ctx != IC_DECK &&
+        !(ctx == IC_EDITOR && layer == LAYER_SELECT))
+        action = binding_exact(ctx, LAYER_PLAIN, keyboard, code);
+    return action;
+}
+
+static int default_start_key(int keyboard, int code) {
+    if (!g_default_start) return 0;
+    if (!keyboard) return code == B_START;
+    return code == LEGACY_KEYS[B_START] && g_key[IC_DECK][IA_START_LAYER].code == 0 &&
+           !key_explicit(IC_DECK, LAYER_PLAIN, code);
+}
+
+int input_start_tap(int keyboard, int code) {
+    if (!default_start_key(keyboard, code)) return 0;
+    int a = g_pad_map[LAYER_PLAIN][B_START];
+    return keyboard && g_key[IC_DECK][a].code != 0 ? 0 : a;
+}
+
+static int slot_has_action(InputContext ctx, int layer, int keyboard, int code, int action) {
+    return binding_exact(ctx, layer, keyboard, code) == action ||
+           (ctx == IC_DECK && layer == LAYER_PLAIN && action == IA_START_LAYER &&
+            default_start_key(keyboard, code));
+}
+
+static int action_layer(int layer) {
+    return layer == LAYER_SELECT ? IA_SELECT_LAYER : IA_START_LAYER;
+}
+
+int input_binding(InputContext ctx, int action, int keyboard, int *layer, int *code) {
+    if (!valid_action(ctx, action)) return 0;
+    if (keyboard && g_key[ctx][action].code) {
+        KeyBinding k = g_key[ctx][action];
+        if (k.code < 0) return 0;
+        if (layer) *layer = k.layer;
+        if (code) *code = k.code;
+        return 1;
+    }
+    for (int l = 0; l < NLAYERS; l++)
+        for (int b = 0; b < B_COUNT; b++) {
+            int k = keyboard ? LEGACY_KEYS[b] : b;
+            if (!slot_has_action(ctx, l, keyboard, k, action)) continue;
+            if (layer) *layer = l;
+            if (code) *code = k;
+            return 1;
+        }
+    return 0;
+}
+
+int input_default_binding(InputContext ctx, int action, int keyboard, int *layer, int *code) {
+    if (!valid_action(ctx, action)) return 0;
+    int l = LAYER_PLAIN, b = -1;
+    if (ctx == IC_DECK) {
+        if (action == IA_SELECT_LAYER) b = B_SELECT;
+        else if (action == IA_START_LAYER) b = B_START;
+        else {
+            int defaults[NLAYERS][B_COUNT];
+            deck_defaults(defaults);
+            for (int i = 0; i < NLAYERS && b < 0; i++)
+                for (int j = 0; j < B_COUNT; j++)
+                    if (defaults[i][j] == action) { l = i; b = j; break; }
+        }
+    } else if (ui_action(action)) {
+        l = (action - 1) / B_COUNT;
+        b = (action - 1) % B_COUNT;
+    } else if (action == IA_SELECT_LAYER && (ctx == IC_BROWSE || ctx == IC_EDITOR)) {
+        b = B_SELECT;
+    }
+    if (b < 0) return 0;
+    if (layer) *layer = l;
+    if (code) *code = keyboard ? LEGACY_KEYS[b] : b;
+    return 1;
+}
+
+/* Check whether the player can actually invoke a binding, including its
+ * layer activator. Main handles those keys first, so a layered assignment
+ * to its own activator does not count as a usable route. */
+static int available_input(InputContext ctx, int kb, int code) {
+    if (kb || ctx == IC_DECK || code != B_R3) return 1;
+    /* R3 is virtual and only selectable in Decks on the single-stick layout. */
+    const char *layout = getenv("OD2_STICK_LAYOUT");
+    return !layout || strcmp(layout, "single");
+}
+
+static int reachable_slot(InputContext ctx, int layer, int kb, int code) {
+    if (!available_input(ctx, kb, code)) return 0;
+    if (layer == LAYER_PLAIN) return 1;
+    int activator;
+    if (!input_binding(ctx, action_layer(layer), kb, NULL, &activator) ||
+        !available_input(ctx, kb, activator)) return 0;
+    int a = kb ? input_legacy_button(activator) : activator;
+    int b = kb ? input_legacy_button(code) : code;
+    if ((a == B_SELECT && b == B_START) || (a == B_START && b == B_SELECT)) return 0;
+    return code != activator &&
+           !slot_has_action(ctx, LAYER_PLAIN, kb, code, IA_SELECT_LAYER) &&
+           !slot_has_action(ctx, LAYER_PLAIN, kb, code, IA_START_LAYER);
+}
+
+static int reachable(InputContext ctx, int action, int kb) {
+    if (kb && g_key[ctx][action].code) {
+        KeyBinding k = g_key[ctx][action];
+        return k.code > 0 && reachable_slot(ctx, k.layer, kb, k.code);
+    }
+    for (int l = 0; l < NLAYERS; l++)
+        for (int b = 0; b < B_COUNT; b++) {
+            int k = kb ? LEGACY_KEYS[b] : b;
+            if (slot_has_action(ctx, l, kb, k, action) && reachable_slot(ctx, l, kb, k)) return 1;
+        }
+    return 0;
+}
+
+#define P(button) IA_UI(LAYER_PLAIN, B_##button)
+static int has_route(InputContext ctx, int kb) {
+    switch (ctx) {
+    case IC_DECK: return reachable(ctx, ACT_BROWSER, kb);
+    case IC_BROWSE:
+        return reachable(ctx, P(R2), kb) && reachable(ctx, P(START), kb) &&
+               reachable(ctx, P(UP), kb) && reachable(ctx, P(DOWN), kb) &&
+               (reachable(ctx, P(Y), kb) || reachable(ctx, P(B), kb));
+    case IC_SETTINGS:
+        return (reachable(ctx, P(UP), kb) || reachable(ctx, P(DOWN), kb)) &&
+               (reachable(ctx, P(A), kb) || reachable(ctx, P(RIGHT), kb)) &&
+               (reachable(ctx, P(B), kb) || reachable(ctx, P(R2), kb) || reachable(ctx, P(START), kb));
+    case IC_MAPPING:
+        return (reachable(ctx, P(UP), kb) || reachable(ctx, P(DOWN), kb)) &&
+               (reachable(ctx, P(LEFT), kb) || reachable(ctx, P(RIGHT), kb)) &&
+               reachable(ctx, P(A), kb) && (reachable(ctx, P(B), kb) || reachable(ctx, P(START), kb));
+    case IC_CREDITS:
+        return reachable(ctx, P(A), kb) || reachable(ctx, P(B), kb) || reachable(ctx, P(START), kb);
+    case IC_AUDIO: case IC_GAIN: case IC_STEMS: case IC_LAYOUT:
+        return reachable(ctx, P(B), kb) || reachable(ctx, P(START), kb);
+    case IC_EDITOR:
+        return reachable(ctx, P(B), kb);
+    default: return 0;
+    }
+}
+#undef P
+
+static int (*context_pad(InputContext ctx))[B_COUNT] {
+    return ctx == IC_DECK ? g_pad_map : g_menu_pad[ctx];
+}
+
+static void clear_pad(InputContext ctx, int action) {
+    if (ctx == IC_DECK) {
+        if (action == IA_SELECT_LAYER) g_default_select = 0;
+        if (action == IA_START_LAYER) g_default_start = 0;
+    }
+    for (int l = 0; l < NLAYERS; l++)
+        for (int b = 0; b < B_COUNT; b++)
+            if (*pad_slot(ctx, l, b) == action) *pad_slot(ctx, l, b) = 0;
+}
+
+/* Edits are checked after all affected slots are updated. Restore the
+ * exact previous state if the edit would cut off the recovery route. */
+typedef struct {
+    int pad[NLAYERS][B_COUNT];
+    KeyBinding key[IA_COUNT];
+    int select, start;
+} BindingEdit;
+
+static BindingEdit save_edit(InputContext ctx) {
+    BindingEdit old;
+    memcpy(old.pad, context_pad(ctx), sizeof old.pad);
+    memcpy(old.key, g_key[ctx], sizeof old.key);
+    old.select = g_default_select; old.start = g_default_start;
+    return old;
+}
+
+static int accept_edit(InputContext ctx, const BindingEdit *old, char *msg, size_t n) {
+    int pad = has_route(ctx, 0), kb = has_route(ctx, 1);
+    if (pad && kb) { g_input_revision++; return 1; }
+    memcpy(context_pad(ctx), old->pad, sizeof old->pad);
+    memcpy(g_key[ctx], old->key, sizeof old->key);
+    g_default_select = old->select; g_default_start = old->start;
+    snprintf(msg, n, "Keep a %s route to Browse and Mapping, with confirm and back", pad ? "keyboard" : "pad");
+    return 0;
+}
+
+int input_assign(InputContext ctx, int action, int layer, int keyboard, int code,
+                 int replace, char *msg, size_t n) {
+    if (!valid_action(ctx, action) || !valid_layer(layer) ||
+        !(keyboard ? valid_key(code) : valid_button(code))) {
+        snprintf(msg, n, "That action, layer, or input is not available");
+        return 0;
+    }
+    int is_modifier = action == IA_SELECT_LAYER || action == IA_START_LAYER;
+    if (layer != LAYER_PLAIN && (is_modifier || !reachable_slot(ctx, layer, keyboard, code))) {
+        snprintf(msg, n, "Use a different input or bind the layer key first");
+        return 0;
+    }
+    if (ctx == IC_DECK && layer == LAYER_PLAIN && default_start_key(keyboard, code) &&
+        slot_has_action(ctx, layer, keyboard, code, action)) {
+        snprintf(msg, n, "%s -> %s", input_label(keyboard, code), input_action_name(ctx, action));
+        return 1;  /* preserve the implicit dual-role default */
+    }
+    int prev = binding_exact(ctx, layer, keyboard, code);
+    if (prev && prev != action && !replace) {
+        snprintf(msg, n, "%s%s is bound to %s. Replace?", LAYER_PREFIX[layer],
+                 input_label(keyboard, code), input_action_name(ctx, prev));
+        return -1;
+    }
+    BindingEdit old = save_edit(ctx);
+    if (keyboard) {
+        if (prev && prev != action) g_key[ctx][prev] = (KeyBinding){ .code = -1 };
+        if (ctx == IC_DECK && layer == LAYER_PLAIN && default_start_key(1, code) && action != IA_START_LAYER)
+            g_key[ctx][IA_START_LAYER] = (KeyBinding){ .code = -1 };
+        g_key[ctx][action] = (KeyBinding){ layer, code };
+    } else {
+        clear_pad(ctx, action);
+        if (ctx == IC_DECK && layer == LAYER_PLAIN) {
+            if (code == B_SELECT) g_default_select = 0;
+            if (code == B_START) g_default_start = 0;
+        }
+        *pad_slot(ctx, layer, code) = action;
+    }
+    if (!accept_edit(ctx, &old, msg, n)) return 0;
+    snprintf(msg, n, "%s%s -> %s", LAYER_PREFIX[layer], input_label(keyboard, code), input_action_name(ctx, action));
+    return 1;
+}
+
+int input_clear(InputContext ctx, int action, int keyboard, char *msg, size_t n) {
+    if (!valid_action(ctx, action)) {
+        snprintf(msg, n, "That action is not available");
+        return 0;
+    }
+    BindingEdit old = save_edit(ctx);
+    if (keyboard) g_key[ctx][action] = (KeyBinding){ .code = -1 };
+    else clear_pad(ctx, action);
+    if (!accept_edit(ctx, &old, msg, n)) return 0;
+    snprintf(msg, n, "%s binding cleared", input_action_name(ctx, action));
+    return 1;
 }
 
 /* ---- doing things -------------------------------------------------------- */
@@ -242,6 +678,9 @@ static void action_up(int a) {
     else if (a == ACT_B_CUE) deck_cue_up(&g_eng.deck[1]);
 }
 
+void mapping_action_press(int action) { action_down(action); }
+void mapping_action_release(int action) { action_up(action); }
+
 /* faders and knobs: v 0..127 */
 static void action_value(int a, int v) {
     float x = v / 127.f;
@@ -282,24 +721,24 @@ static void action_value(int a, int v) {
 static int g_held_act[B_COUNT];
 
 void mapping_pad_press(int btn, int layer) {
-    int a = g_pad_map[layer >= 0 && layer < NLAYERS ? layer : 0][btn];
+    if (!valid_button(btn)) return;
+    int a = g_pad_map[valid_layer(layer) ? layer : LAYER_PLAIN][btn];
     g_held_act[btn] = a;
-    if (a) action_down(a);
+    if (a) mapping_action_press(a);
 }
 void mapping_pad_release(int btn) {
+    if (!valid_button(btn)) return;
     int a = g_held_act[btn];
     g_held_act[btn] = 0;
-    if (a) action_up(a);
+    if (a) mapping_action_release(a);
 }
-int mapping_held_action(int btn) { return g_held_act[btn]; }
+int mapping_held_action(int btn) { return valid_button(btn) ? g_held_act[btn] : 0; }
 
 int mapping_pad_of(int act, int *layer, int *btn) {
-    for (int l = 0; l < NLAYERS; l++)
-        for (int b = 0; b < B_COUNT; b++)
-            if (g_pad_map[l][b] == act) { *layer = l; *btn = b; return 1; }
-    return 0;
+    return input_binding(IC_DECK, act, 0, layer, btn);
 }
 int mapping_layer_used(int layer) {
+    if (!valid_layer(layer)) return 0;
     for (int b = 0; b < B_COUNT; b++) if (g_pad_map[layer][b]) return 1;
     return 0;
 }
@@ -311,28 +750,32 @@ static int pad_count(int act) {
 }
 
 int mapping_assign_pad(int act, int layer, int btn, char *msg, size_t n) {
-    msg[0] = 0;
-    if (act <= 0 || act >= NACT) return 0;
+    if (act <= 0 || act >= NACT || !valid_layer(layer) || !valid_button(btn)) {
+        snprintf(msg, n, "That action, layer, or input is not available");
+        return 0;
+    }
     if (action_continuous(act)) { snprintf(msg, n, "This one is for a MIDI fader or knob"); return 0; }
     if (btn == B_SELECT) { snprintf(msg, n, "SELECT is the layer key -- pick another button"); return 0; }
-    if (layer == LAYER_SELECT && btn == B_START) { snprintf(msg, n, "SELECT + START always quits"); return 0; }
-    if (layer == LAYER_START && btn == B_START) { snprintf(msg, n, "START is the START layer key -- pick another button"); return 0; }
-    int prev = g_pad_map[layer][btn];
-    if (prev == ACT_BROWSER && act != ACT_BROWSER && pad_count(ACT_BROWSER) <= 1) {
-        snprintf(msg, n, "That button opens BROWSE -- move BROWSE first"); return 0;
+    if (btn == B_START && layer != LAYER_PLAIN) {
+        snprintf(msg, n, "START is a layer key -- pick another button"); return 0;
     }
-    for (int l = 0; l < NLAYERS; l++) for (int b = 0; b < B_COUNT; b++) if (g_pad_map[l][b] == act) g_pad_map[l][b] = ACT_NONE;
-    g_pad_map[layer][btn] = act;
-    if (prev && prev != act) snprintf(msg, n, "%s%s taken from: %s", LAYER_PREFIX[layer], BNAME[btn], action_name(prev));
-    else snprintf(msg, n, "%s%s -> %s", LAYER_PREFIX[layer], BNAME[btn], action_name(act));
-    return 1;
+    if (btn == B_START && g_default_start) {
+        /* The legacy menu assigns the tap, leaving the layer key intact. */
+        BindingEdit old = save_edit(IC_DECK);
+        clear_pad(IC_DECK, act);
+        g_pad_map[layer][btn] = act;
+        if (!accept_edit(IC_DECK, &old, msg, n)) return 0;
+        snprintf(msg, n, "%s -> %s", BNAME[btn], action_name(act));
+        return 1;
+    }
+    return input_assign(IC_DECK, act, layer, 0, btn, 1, msg, n);
 }
 
 void mapping_clear(int act, char *msg, size_t n) {
-    msg[0] = 0;
+    if (n) msg[0] = 0;
     if (act <= 0 || act >= NACT) return;
     if (act == ACT_BROWSER) snprintf(msg, n, "BROWSE keeps its button (MIDI cleared)");
-    else for (int l = 0; l < NLAYERS; l++) for (int b = 0; b < B_COUNT; b++) if (g_pad_map[l][b] == act) g_pad_map[l][b] = ACT_NONE;
+    else if (!action_continuous(act)) input_clear(IC_DECK, act, 0, msg, n);
     memset(&g_midi_map[act], 0, sizeof g_midi_map[act]);
 }
 
@@ -352,61 +795,207 @@ static int btn_by_name(const char *k) {
     return -1;
 }
 
+static int name_index(const char *name, const char *const *names, int count) {
+    for (int i = 0; i < count; i++) if (!strcmp(name, names[i])) return i;
+    return -1;
+}
+
+int input_axis_option(const char *name, int fallback) {
+    int i = name ? name_index(name, AXIS_NAMES, AXIS_COUNT) : -1;
+    return i >= 0 && g_axis[i] >= 0 ? g_axis[i] : fallback;
+}
+
+int input_axis_set(const char *name, int value) {
+    int i = name ? name_index(name, AXIS_NAMES, AXIS_COUNT) : -1;
+    if (i < 0 || g_safe_bindings || value < 0 || value > (i == AXIS_DEADZONE ? 95 : 1)) return 0;
+    g_axis[i] = value;
+    g_input_revision++;
+    return 1;
+}
+
+static int parse_int(const char *text, int *out) {
+    char *end;
+    errno = 0;
+    long val = strtol(text, &end, 10);
+    if (end == text || *end || errno == ERANGE || val < INT_MIN || val > INT_MAX) return 0;
+    *out = (int)val;
+    return 1;
+}
+
+static const char *input_action_key(InputContext ctx, int a, char key[32]) {
+    if (!a) return "NONE";
+    if (a >= IA_FOCUS) return EXTRA[a - IA_FOCUS].key;
+    if (ctx == IC_DECK) return ACT[a].key;
+    int slot = a - 1;
+    snprintf(key, 32, "UI_%s_%s", LAYERS[slot / B_COUNT], BNAME[slot % B_COUNT]);
+    return key;
+}
+
+static int input_action_by_key(InputContext ctx, const char *key) {
+    if (!strcmp(key, "NONE")) return 0;
+    for (int i = 0, a; (a = input_action_at(ctx, i)); i++) {
+        char tmp[32];
+        if (!strcmp(key, input_action_key(ctx, a, tmp))) return a;
+    }
+    return -1;
+}
+
+static int legacy_slot(int layer, int b, int a) {
+    return a > 0 && a < NACT && !action_continuous(a) &&
+           b != B_SELECT && !(b == B_START && layer != LAYER_PLAIN);
+}
+
 void mapping_save(void) {
-    if (!g_path[0]) return;
+    if (!g_path[0] || g_safe_bindings) return;
     char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
     FILE *f = fopen(tmp, "w");
     if (!f) { od2_log("mapping: cannot write %s", g_path); return; }
-    fprintf(f, "# decks4all button & MIDI mapping. Edit in the app: BROWSE > R2 > Button & MIDI mapping.\n");
-    fprintf(f, "# Delete this file to get the default layout back.\n");
-    static const char *LN[NLAYERS] = { "plain", "select", "start" };
+    fprintf(f, "# decks4all pad, keyboard & MIDI mapping. Edit in Settings > Mapping.\n");
+    fprintf(f, "# OD2_SAFE_BINDINGS=1 uses defaults without changing this file.\n");
     for (int l = 0; l < NLAYERS; l++)
         for (int b = 0; b < B_COUNT; b++)
-            if (g_pad_map[l][b]) fprintf(f, "pad %s %s %s\n", LN[l], BNAME[b], ACT[g_pad_map[l][b]].key);
+            if (legacy_slot(l, b, g_pad_map[l][b]))
+                fprintf(f, "pad %s %s %s\n", LAYERS[l], BNAME[b], ACT[g_pad_map[l][b]].key);
     fprintf(f, "start_layer_saved 1\n");
     for (int a = 1; a < NACT; a++) {
         MidiBind *m = &g_midi_map[a];
         if (m->type) fprintf(f, "midi %s %d %d %s\n", m->type == 1 ? "note" : "cc", m->ch + 1, m->num, ACT[a].key);
     }
-    if (fclose(f) == 0) plat_replace_file(tmp, g_path); else remove(tmp);
-    od2_log("mapping: saved");
+    if (!g_default_select) fprintf(f, "dual select 0\n");
+    if (!g_default_start) fprintf(f, "dual start 0\n");
+    for (int i = 0; i < AXIS_COUNT; i++)
+        if (g_axis[i] >= 0) fprintf(f, "axis %s %d\n", AXIS_NAMES[i], g_axis[i]);
+    int defaults[IC_COUNT][NLAYERS][B_COUNT];
+    menu_defaults(defaults);
+    for (int c = IC_DECK; c < IC_COUNT; c++) {
+        for (int l = 0; l < NLAYERS; l++)
+            for (int b = 0; b < B_COUNT; b++) {
+                int a = *pad_slot(c, l, b);
+                if (c == IC_DECK ? (!a || legacy_slot(l, b, a)) : a == defaults[c][l][b]) continue;
+                char key[32];
+                fprintf(f, "bind %s %s %s %s\n", CONTEXTS[c], LAYERS[l], BNAME[b], input_action_key(c, a, key));
+            }
+        for (int a = 1; a < IA_COUNT; a++) {
+            KeyBinding k = g_key[c][a];
+            if (!k.code) continue;
+            char key[32];
+            fprintf(f, "key %s %s %d %s\n", CONTEXTS[c], LAYERS[k.layer], k.code, input_action_key(c, a, key));
+        }
+    }
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok && plat_replace_file(tmp, g_path) == 0) {
+        od2_log("mapping: saved");
+    } else {
+        remove(tmp);
+        od2_log("mapping: cannot replace %s", g_path);
+    }
 }
 
 void mapping_load(const char *data_dir) {
     snprintf(g_path, sizeof g_path, "%s/mapping.conf", data_dir);
     mapping_defaults();
+    const char *safe = getenv("OD2_SAFE_BINDINGS");
+    g_safe_bindings = safe && !strcmp(safe, "1");
+    if (g_safe_bindings) {
+        od2_log("mapping: safe bindings, ignoring %s", g_path);
+        return;
+    }
     FILE *f = fopen(g_path, "r");
     if (!f) return;
-    memset(g_pad_map, 0, sizeof g_pad_map);
-    char line[256]; int start_saved = 0;
+    int legacy[NLAYERS][B_COUNT] = {{0}};
+    int extended[IC_COUNT][NLAYERS][B_COUNT];
+    for (int c = 0; c < IC_COUNT; c++)
+        for (int l = 0; l < NLAYERS; l++)
+            for (int b = 0; b < B_COUNT; b++) extended[c][l][b] = -1;
+    char line[256];
+    int start_saved = 0, have_legacy_pad = 0, keep_select = 1, keep_start = 1;
     while (fgets(line, sizeof line, f)) {
-        char w1[16], w2[16], w3[16], w4[32]; int ch, num;
-        if (!strncmp(line, "start_layer_saved", 17)) { start_saved = 1; continue; }
-        if (sscanf(line, "pad %15s %15s %31s", w2, w3, w4) == 3) {
-            int b = btn_by_name(w3), a = act_by_key(w4), l = !strcmp(w2, "select") ? LAYER_SELECT : !strcmp(w2, "start") ? LAYER_START : LAYER_PLAIN;
-            if (b >= 0 && b != B_SELECT && a && !action_continuous(a) && !(l != LAYER_PLAIN && b == B_START)) g_pad_map[l][b] = a;
-        } else if (sscanf(line, "midi %15s %d %d %31s", w1, &ch, &num, w4) == 4) {
-            int a = act_by_key(w4);
-            if (a && ch >= 1 && ch <= 16 && num >= 0 && num <= 127) {
-                g_midi_map[a].type = !strcmp(w1, "note") ? 1 : 2;
+        char w1[16], w2[16], w3[32], w4[32], w5[32]; int ch, num;
+        if (sscanf(line, " %15s", w1) != 1 || w1[0] == '#') continue;
+        if (!strcmp(w1, "start_layer_saved")) { start_saved = 1; continue; }
+        if (!strcmp(w1, "pad") && sscanf(line, " %*s %15s %15s %31s", w2, w3, w4) == 3) {
+            int b = btn_by_name(w3), a = act_by_key(w4), l = name_index(w2, LAYERS, NLAYERS);
+            if (b >= 0 && l >= 0 && legacy_slot(l, b, a)) {
+                legacy[l][b] = a;
+                have_legacy_pad = 1;
+            }
+        } else if (!strcmp(w1, "midi") && sscanf(line, " %*s %15s %31s %31s %31s", w2, w3, w4, w5) == 4) {
+            int a = act_by_key(w5);
+            int type = !strcmp(w2, "note") ? 1 : !strcmp(w2, "cc") ? 2 : 0;
+            if (a && type && parse_int(w3, &ch) && parse_int(w4, &num) &&
+                ch >= 1 && ch <= 16 && num >= 0 && num <= 127) {
+                g_midi_map[a].type = (uint8_t)type;
                 g_midi_map[a].ch = (uint8_t)(ch - 1); g_midi_map[a].num = (uint8_t)num;
+            }
+        } else if (!strcmp(w1, "dual") && sscanf(line, " %*s %15s %15s", w2, w3) == 2 && !strcmp(w3, "0")) {
+            if (!strcmp(w2, "select")) keep_select = 0;
+            else if (!strcmp(w2, "start")) keep_start = 0;
+        } else if (!strcmp(w1, "axis") && sscanf(line, " %*s %15s %31s", w2, w3) == 2) {
+            int i = name_index(w2, AXIS_NAMES, AXIS_COUNT), value;
+            if (i >= 0 && parse_int(w3, &value) && value >= 0 &&
+                value <= (i == AXIS_DEADZONE ? 95 : 1)) g_axis[i] = value;
+        } else if ((!strcmp(w1, "bind") || !strcmp(w1, "key")) &&
+                   sscanf(line, " %*s %15s %15s %31s %31s", w2, w3, w4, w5) == 4) {
+            int c = name_index(w2, CONTEXTS, IC_COUNT), l = name_index(w3, LAYERS, NLAYERS);
+            if (c < 0 || l < 0) continue;
+            int a = input_action_by_key(c, w5);
+            if (a < 0 || (l != LAYER_PLAIN && (a == IA_SELECT_LAYER || a == IA_START_LAYER))) continue;
+            if (!strcmp(w1, "bind")) {
+                int b = btn_by_name(w4);
+                if (b >= 0) extended[c][l][b] = a;
+            } else if (a) {
+                int code;
+                if (!parse_int(w4, &code) || (code != -1 && !valid_key(code))) continue;
+                int prev = code > 0 ? key_explicit(c, l, code) : 0;
+                if (prev && prev != a) g_key[c][prev] = (KeyBinding){ .code = -1 };
+                g_key[c][a] = (KeyBinding){ l, code };
             }
         }
     }
+    int read_ok = !ferror(f);
     fclose(f);
-    if (!start_saved) {                               /* a 1.1 mapping: add the stems layer, where free */
-        int keep[B_COUNT]; memcpy(keep, g_pad_map[LAYER_START], sizeof keep);
-        start_layer_defaults();
-        for (int b = 0; b < B_COUNT; b++) {
-            int a = g_pad_map[LAYER_START][b];
-            if (keep[b]) g_pad_map[LAYER_START][b] = keep[b];
-            else if (a && pad_count(a) > 1) g_pad_map[LAYER_START][b] = 0;
+    if (!read_ok) {
+        mapping_defaults();
+        od2_log("mapping: cannot read %s", g_path);
+        return;
+    }
+    if (have_legacy_pad || start_saved) {
+        int stems[B_COUNT];
+        memcpy(stems, g_pad_map[LAYER_START], sizeof stems);
+        memcpy(g_pad_map, legacy, sizeof legacy);
+        if (!start_saved) {                    /* 1.1: add START stems where free */
+            for (int b = 0; b < B_COUNT; b++)
+                if (!g_pad_map[LAYER_START][b] && stems[b] && !pad_count(stems[b]))
+                    g_pad_map[LAYER_START][b] = stems[b];
         }
     }
-    if (!pad_count(ACT_BROWSER)) {                    /* never lock the user out */
-        int b = g_pad_map[0][B_START] ? -1 : B_START;
-        if (b < 0) for (int i = 0; i < B_COUNT && b < 0; i++) if (i != B_SELECT && !g_pad_map[0][i]) b = i;
-        g_pad_map[0][b < 0 ? B_START : b] = ACT_BROWSER;
+    /* A legacy file must still have a recovery binding should newer records
+     * prove invalid. Do this repair only for the legacy baseline. */
+    int baseline[NLAYERS][B_COUNT];
+    memcpy(baseline, g_pad_map, sizeof baseline);
+    if (!pad_count(ACT_BROWSER)) {
+        int b = baseline[LAYER_PLAIN][B_START] ? -1 : B_START;
+        for (int i = 0; i < B_COUNT && b < 0; i++)
+            if (i != B_SELECT && !baseline[LAYER_PLAIN][i]) b = i;
+        baseline[LAYER_PLAIN][b < 0 ? B_START : b] = ACT_BROWSER;
+    }
+    g_default_select = keep_select; g_default_start = keep_start;
+    for (int c = IC_DECK; c < IC_COUNT; c++) {
+        int before[NLAYERS][B_COUNT];
+        memcpy(before, c == IC_DECK ? baseline : context_pad(c), sizeof before);
+        for (int l = 0; l < NLAYERS; l++)
+            for (int b = 0; b < B_COUNT; b++)
+                if (extended[c][l][b] >= 0) *pad_slot(c, l, b) = extended[c][l][b];
+        if (!has_route(c, 0)) {
+            memcpy(context_pad(c), before, sizeof before);
+            if (c == IC_DECK) g_default_select = g_default_start = 1;
+            od2_log("mapping: repaired the %s pad recovery route", CONTEXTS[c]);
+        }
+        if (!has_route(c, 1)) {
+            memset(g_key[c], 0, sizeof g_key[c]);
+            od2_log("mapping: repaired the %s keyboard recovery route", CONTEXTS[c]);
+        }
     }
     od2_log("mapping: loaded %s", g_path);
 }
@@ -416,12 +1005,34 @@ static int    g_mfd = -1;
 static char   g_mname[160];
 static double g_mscan;
 static int    g_learn = -1;
+static MidiBind g_pending_midi;
 static uint8_t g_st, g_d[2]; static int g_need, g_have, g_sysex;
 static uint8_t g_ccbtn[16][128];                      /* last CC value, for CC used as a button */
 
 const char *mapping_midi_device(void) { return g_mfd >= 0 ? g_mname : NULL; }
-void mapping_midi_learn(int act) { g_learn = act; }
+void mapping_midi_learn(int act) {
+    g_learn = act > 0 && act < NACT ? act : -1;
+    g_pending_midi = (MidiBind){0};
+}
 int  mapping_midi_learning(void) { return g_learn; }
+
+int mapping_midi_pending(MidiBind *binding) {
+    if (g_learn < 0 || !g_pending_midi.type) return 0;
+    if (binding) *binding = g_pending_midi;
+    return 1;
+}
+
+int mapping_midi_commit(void) {
+    MidiBind m;
+    if (!mapping_midi_pending(&m)) return 0;
+    for (int a = 1; a < NACT; a++)
+        if (g_midi_map[a].type == m.type && g_midi_map[a].ch == m.ch && g_midi_map[a].num == m.num)
+            g_midi_map[a] = (MidiBind){0};
+    g_midi_map[g_learn] = m;
+    mapping_midi_learn(-1);
+    g_input_revision++;
+    return 1;
+}
 
 static void midi_open(void) {
     if (plat_midi_open(g_mname, sizeof g_mname)) {
@@ -435,13 +1046,8 @@ static void midi_open(void) {
 static void midi_message(int type, int ch, int num, int val) {
     /* type 1 note on, 0 note off, 2 CC */
     if (g_learn > 0 && (type == 1 || type == 2)) {
-        int t = type == 1 ? 1 : 2;
-        for (int a = 1; a < NACT; a++)
-            if (g_midi_map[a].type == t && g_midi_map[a].ch == ch && g_midi_map[a].num == num) memset(&g_midi_map[a], 0, sizeof g_midi_map[a]);
-        g_midi_map[g_learn].type = (uint8_t)t; g_midi_map[g_learn].ch = (uint8_t)ch; g_midi_map[g_learn].num = (uint8_t)num;
-        char b[48]; midi_bind_text(&g_midi_map[g_learn], b, sizeof b);
-        ui_toast("%s -> %s", b, action_name(g_learn));
-        g_learn = -1;
+        if (!g_pending_midi.type)
+            g_pending_midi = (MidiBind){ (uint8_t)type, (uint8_t)ch, (uint8_t)num };
         return;
     }
     int t = type == 2 ? 2 : 1;
