@@ -12,13 +12,14 @@ static int SDLCALL render(void *unused) {
     Uint32 start=SDL_GetTicks();
     for (int i=0;!atomic_load(&stop);i++) {
         float pcm[960];
-        for (int j=0;j<960;j++) pcm[j]=g_set.role?.25f:.125f;
+        const float local=g_set.role?.25f:.125f;
+        for (int j=0;j<960;j++) pcm[j]=local;
         SDL_LockMutex(audio);
         link_audio(pcm,480);
         SDL_UnlockMutex(audio);
         if (!g_set.role && SDL_GetTicks()-start>1300) {
             int valid=1;
-            for (int j=0;j<960;j++) if (fabs(pcm[j]-.375)>.001) valid=0;
+            for (int j=0;j<960;j++) if (pcm[j]!=local) valid=0;
             if (valid) good++; else { if (bad<8) fprintf(stderr,"bad at %d ms, first %.5f\n",SDL_GetTicks()-start,pcm[0]); bad++; }
         }
         int ms=(int)(start+(unsigned)(i*(g_set.role?10.001:10.0)+10)-SDL_GetTicks());
@@ -36,7 +37,7 @@ int main(void) {
     pid_t child=fork();
     if (child<0) return 1;
     static Track mock; mock.rate=48000;
-    g_eng.rate=48000; g_set.single=2; g_set.wireless=1; g_set.role=child==0;
+    g_eng.rate=48000; g_set.single=2; g_set.role=child==0;
     static Track first;
     static unsigned char peaks[3000];
     first.rate=48000; first.wave=mock.wave=peaks; first.wave_cols=mock.wave_cols=1000;
@@ -83,7 +84,7 @@ int main(void) {
     atomic_store(&stop,1); SDL_WaitThread(t,NULL);
     char b[100]; link_value(8,b,sizeof b);
     if (child) {
-        fprintf(stderr,"Complete mixed blocks %u, damaged %u, gaps / queue drops %s\n",good,bad,b);
+        fprintf(stderr,"Unchanged local blocks %u, modified %u; sync status %s\n",good,bad,b);
         ok &= good>300 && !bad;
     }
     link_stop(); SDL_DestroyMutex(audio);

@@ -22,6 +22,9 @@ void editor_hotcue(int slot) { edit_hot=slot+1; }
 void editor_hotcue_delete(int slot) { edit_hot=-(slot+1); }
 void engine_lock(void) {}
 void engine_unlock(void) {}
+double midi_clock_bpm(void) { return 0; }
+int midi_clock_running(void) { return 0; }
+void midi_clock_send_tick(double now) { (void)now; }
 void ui_toast(const char *s,...) { fprintf(stderr,"%s\n",s); }
 void master_manual(float v) { g_eng.master_db=v; }
 void deck_trim(Deck *d,float v) { d->trim_db=v; }
@@ -134,9 +137,10 @@ static int host_test(void) {
 }
 int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"host")) return host_test();
-    (void)argv;
-    int audio_blocks=0;
-    g_eng.rate=48000; g_set.wireless=argc>1;
+    int changed_blocks=0;
+    g_eng.rate=48000;
+    /* A stale setting from the experimental PCM builds must not enable mixing. */
+    g_set.wireless=argc>1 && !strcmp(argv[1],"legacy-audio");
     pid_t child=fork();
     if (child<0) return 1;
     g_set.single=2; g_set.role=child==0;
@@ -151,18 +155,17 @@ int main(int argc,char **argv) {
         }
         link_tick(SDL_GetTicks()/1000.);
         float pcm[960];
-        for (int j=0;j<960;j++) pcm[j]=child?.125f:.25f;
+        const float local=child?.125f:.25f;
+        for (int j=0;j<960;j++) pcm[j]=local;
         link_audio(pcm,480);
-        if (fabs(pcm[100]-.375)<.001) audio_blocks++;
+        for (int j=0;j<960;j++) if (pcm[j]!=local) { changed_blocks++; break; }
         SDL_Delay(10);
     }
     int ok=link_connected() && g_eng.peer_playing && g_eng.peer_bpm==(child?125:128)
         && g_eng.peer_phase==.375 && fabs(g_eng.xfade-.75)<.001 && fabs(g_eng.deck[!!child].trim_db-3)<.001;
     fprintf(stderr,"player %d connected=%d bpm=%.2f phase=%.3f cross=%.2f trim=%.1f\n",g_set.role,link_connected(),g_eng.peer_bpm,g_eng.peer_phase,g_eng.xfade,g_eng.deck[!!child].trim_db);
-    if (child) {
-        fprintf(stderr,"Wireless master blocks with both players: %d\n",audio_blocks);
-        ok &= g_set.wireless ? audio_blocks>35 : audio_blocks==0;
-    }
+    fprintf(stderr,"Audio blocks changed by WiFi sync: %d\n",changed_blocks);
+    ok &= changed_blocks==0;
     link_tick(SDL_GetTicks()/1000.+2);
     link_tick(SDL_GetTicks()/1000.+4);
     ok &= !link_connected();
