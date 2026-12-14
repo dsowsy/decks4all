@@ -15,10 +15,36 @@ headers, so the text stays sharp; big ones (1080p and up) at 720 lines and
 scaled up. The size used is
 in `log.txt` (`screen:` line).
 
+## RG40XX V on KNULLI
+[PortMaster lists the RG40XX V](https://portmaster.games/installation/supported-handhelds/)
+as a 640×480, one-stick handheld supported by KNULLI. This port uses the
+same aarch64 PortMaster package as the dual-stick layout.
+
+1. If needed, install PortMaster from KNULLI: **Start > Device Settings >
+   Install PortMaster**. See the [KNULLI PortMaster guide](https://knulli.org/systems/portmaster/).
+2. Extract `decks4all-1.2-PortMaster.zip` into `roms/ports/` on the storage
+   KNULLI uses for games. Check for both `roms/ports/decks4all.sh` and
+   `roms/ports/decks4all/`; there should not be an extra zip-named folder
+   around them. Back up `roms/ports/decks4all/data/` and any custom `pad.conf`
+   before updating an existing install.
+3. Put a few MP3, FLAC or WAV files in `roms/music/`, then launch
+   **decks4all** from **Ports**. If the entry is missing, use
+   **Start > Game Settings > Update Gamelists** in EmulationStation.
+
+For a first check, load a track on each deck with **Y** and **B**, leave
+Browse with **START**, and try the [single-stick controls](#single-stick-layout)
+on both decks. Confirm the face buttons by position (Y left, B bottom, X
+top, A right), then try Grid Editor and the menu Quit. For a hardware test,
+also check stick travel and click, audio with key lock on both decks, and
+DSP/FPS and memory with stem tracks. Try USB input if you use it.
+`roms/ports/decks4all/log.txt` records the detected device, panel, pad mode,
+audio driver and periodic memory use. PortMaster platform support is not
+confirmation that this app build has passed those physical checks.
+
 ## Getting started
 Opens on BROWSE, in the folder you browsed last (at first: the music
 folder). D-pad picks a track, **Y** loads it to deck A, **B** to deck B.
-**START** closes / reopens the browser.
+**START** on its own closes / reopens the browser by default.
 
 **Folders:** the browser shows the folder you are in: **UP A FOLDER** first,
 then its folders, then its tracks. **D-pad RIGHT** (or Y / B on a folder)
@@ -49,6 +75,9 @@ app starts more than 8 h after the last one (a new gig), or from Settings.
 show only the detected key.
 
 ## Pad
+The tables show the defaults, including the two-stick layout. The RG40XX V
+uses the [single-stick layout](#single-stick-layout) by default.
+
 | | Deck A | Deck B |
 |---|---|---|
 | CUE | **Y** | **B** |
@@ -72,9 +101,34 @@ lines match across the whole screen, not only under the playhead.
 
 D-pad: ◀ ▶ crossfader (hold to slide) · ▲ ▼ waveform zoom.
 
-The two lines at the bottom of the screen always show the current mapping:
-remap a button and its hint changes too. On a computer they show keyboard
-keys after you press a key, and gamepad buttons after you press a button.
+When shown, the control hints follow the current mappings and the input in
+use: keyboard keys after you press a key, and pad buttons after you press
+a pad button.
+
+### Single-stick layout
+- **Choose a deck:** with the stick centered, press and release **SELECT**
+  by itself. The text focus indicator switches between **A** and **B**.
+  Focus starts on A and is kept when you return from Browse or Settings.
+  There is no time limit for the press. Both decks keep playing; the focus
+  only decides which deck gets the stick and its click.
+- **Move the stick:** left/right jogs the focused deck and up/down applies
+  its FX. Hold **SELECT** before moving for tempo and volume instead. A
+  SELECT press used with another button or the stick does not switch focus.
+  Center the stick before using it again after changing modes. Moving the
+  stick before pressing SELECT still does [FX lock and backspin](#stick--select-tricks);
+  FX already locked on the other deck can keep running.
+- **Click the stick:** the same click runs the focused deck's **L3** or **R3**
+  binding. Defaults: **+16 beats**, **SELECT + click** resets tempo, and
+  **START + click** restores all stems. You can remap the two click slots
+  separately. Face buttons, shoulders and D-pad don't follow focus.
+- **Browse and Grid Editor:** in Browse the stick scrolls the list; in Grid
+  Editor it scrubs. Press and release **SELECT** alone in Grid Editor to
+  switch coarse/fine scrub; the editor shows the current mode.
+
+To select a layout manually, add `OD2_STICK_LAYOUT=single` or
+`OD2_STICK_LAYOUT=dual` to the installed `decks4all/pad.conf` and relaunch.
+Use `dual` for two independent sticks; remove the line to use the launcher's
+default again.
 
 ## Hold SELECT
 | | Deck A | Deck B |
@@ -87,7 +141,8 @@ keys after you press a key, and gamepad buttons after you press a button.
 | TEMPO to 0 | L3 | R3 |
 
 SELECT + D-pad: ◀ ▶ crossfader hard A / B · ▼ centre · ▲ quantize.
-**SELECT + START quits.**
+**SELECT + START** is the emergency exit. To exit without a chord,
+open **Browse > Settings** and choose **Quit**.
 
 ## Hold START: stems
 | | Deck A | Deck B |
@@ -99,7 +154,7 @@ SELECT + D-pad: ◀ ▶ crossfader hard A / B · ▼ centre · ▲ quantize.
 | all stems back on | L3 | R3 |
 
 START tapped alone still opens BROWSE (on release). While START is held the
-hint lines show this layer. Every function can go on the START layer
+hint lines show this layer. Deck functions can be placed on the START layer
 (Settings > Button & MIDI mapping), not only stems.
 
 ## Stems
@@ -255,29 +310,64 @@ and MIDI.
   3-colour waveform on a stem deck too).
 
 ## Button & MIDI mapping (Settings > Button & MIDI mapping)
-Every deck-screen function is listed with its pad button and MIDI control.
-The default is exactly the layout above.
+Bindings are per action and per screen: **Decks**, **Browse**,
+**Settings** (including its pages) and **Grid Editor**. Pad and keyboard
+bindings are independent: changing a key does not change the pad binding.
+Focus, layer activation, Browse and editor scrub mode can be mapped along
+with other actions. The same input can do different things in different
+screens or layers.
 
-| | |
-|--|--|
-| UP / DOWN, L1 / R1 | choose / page |
-| **A** | assign a pad button: press the button you want (hold SELECT while pressing it for the SELECT layer, hold START for the START layer; START tapped alone takes START itself) |
-| **X** | MIDI learn: press a key / pad or move a fader / knob on your controller |
-| **Y** | clear that function |
-| first row, A twice | **restore the default mapping** |
-| B | back (saved to `data/mapping.conf`) |
+For button learn, choose the action, input device and layer before
+capturing the new button or key. There is no capture countdown and no need
+to hold a modifier to select a layer. Review the proposed binding and any
+conflict before confirming, or cancel to keep the current binding. The app
+keeps a working route to Browse, Settings and Mapping and protects the
+controls needed to back out or confirm.
 
-Extra functions with no button by default: beat jump -16, headphone cue per
-deck, EQ HI / MID / LOW kill and EQ reset per deck. MIDI-only: crossfader,
-channel volumes, 3-band EQ knobs, stem levels (one fader per stem and deck), stick-FX amount (centre = off), tempo
-faders, headphone mix and level. Pads and keys send notes, knobs and
-faders send CCs; a CC can also work as a button (pressed above half).
-Fixed so you can never lock yourself out: SELECT and START are the layer
-keys, SELECT + START quits, and BROWSE always keeps a pad button. A
-`mapping.conf` from 1.1 gets the START stem layer added where those buttons
-are free. Deleting `mapping.conf`
-also brings the default back. USB MIDI controllers on the OTG port are found
-on their own (and when plugged in later).
+The deck MIDI controls still use note/CC learn. A MIDI pad or key usually
+sends a note; a knob or fader usually sends a CC. A CC can also be used as
+a button (pressed above half). Alternatives to the stick include MIDI
+tempo and channel-volume faders, stick-FX amount (centre = off) and beat
+jump. MIDI does not expose jog; assign digital jog for pad or keyboard
+instead. USB MIDI devices the operating system exposes can be mapped after
+connecting.
+
+Your profile remains in `data/mapping.conf` on the handheld (see
+[On a computer](#on-a-computer-windows-macos-linux) for desktop paths).
+Existing pad and MIDI records still load; 1.1 files get START-layer stem
+defaults where those buttons are free. New screen, keyboard and axis
+records are saved alongside the original bindings. Back up the file before
+resetting the profile or opening it with an older version.
+
+### Playing without simultaneous presses
+The default layer mode is **hold**. Choose **one-shot** to press and
+release a layer control, then press one action; the layer clears after
+that action. Choose **latched** to leave that layer active for several
+actions until you cancel it. Use the layer indicator to check which
+bindings are active. For a no-chord layout, keep separate bindings for
+entering a layer, switching stick focus and opening Browse. If you repurpose
+a button used by a default shortcut, give that shortcut a new binding if
+you still need it. Keep working navigation, select and back bindings.
+
+For a practice run: load both decks from Browse, switch stick focus with
+its own action, activate the START layer and press a stem control, then
+cancel the layer (if latched). Open Browse with its own action, open Grid
+Editor and make an edit. Return to Browse to save, then open Settings >
+Button & MIDI mapping, learn a binding and exit using Settings > Quit.
+Each step can be done with separate presses.
+
+### Playing without a stick
+In the mapping screen, assign digital jog and tempo, volume and FX steps
+for Decks, and coarse/fine seek for Grid Editor. Those extra digital
+actions start unbound in the legacy layout, so assign the ones you need to
+pad buttons or keyboard keys first. Browse and Settings already support
+digital navigation. Axis tuning lets you change stick roles or directions,
+invert an axis, adjust the deadzone for drift, or disable an axis entirely.
+
+Use the optional readability controls if small text or fast repeats are
+an obstacle: larger/higher-contrast navigation and hint text, longer
+notifications, and slower or disabled navigation repeat. Focus, grid
+scrub mode and layer state are shown in text, not just by colour.
 
 ## 3-band EQ (for DJ controllers)
 Each deck has a HI / MID / LOW isolator EQ, like a club mixer channel. On the
@@ -335,7 +425,7 @@ every grid beat (high click = bar start).
 | | |
 |--|--|
 | START | play / pause |
-| Left stick / right stick | scrub (fast / fine) |
+| Left stick / right stick | scrub (fast / fine) on dual-stick; SELECT alone toggles coarse / fine on single-stick |
 | L1 / R1 | back / forward 1 bar · L2 / R2: 16 bars |
 | **Y** | **beat on the playhead**: the nearest grid line moves exactly onto the playhead (BPM and bar count stay) |
 | **A** | **beat 1 here**: the grid line nearest the playhead becomes the start of a bar |
@@ -395,7 +485,8 @@ and survive re-analysis. Edited tracks show **GRID** in the browser.
   | Enter | START | Left Shift | SELECT |
   | F11 | fullscreen | Esc | quit |
 
-  The sticks (jog, stick FX) need a gamepad or a MIDI controller.
+  For keyboard-only use, assign digital jog, tempo, volume, FX and grid
+  seek in [Button & MIDI mapping](#button--midi-mapping-settings--button--midi-mapping).
 - **MIDI controllers:** plug one in, then map it in Settings > Button & MIDI
   mapping (MIDI learn).
 - **Where settings live:** settings, mapping, the analysis cache and
@@ -418,12 +509,21 @@ from this folder. Thank you!
 
 `log.txt` next to this file has everything: audio driver and rate, pad
 name, analysis results, `[mem]` and `status` lines every 15 s.
-Buttons feel swapped? On ROCKNIX the firmware's own button map is used;
-on other firmwares (Knulli, muOS, ArkOS, AmberELEC, CrossMix, ...) the pad
-is read through PortMaster's mapping for your device, by position. If it is
-still wrong: in `pad.conf` set `OD2_PAD=native` and `OD2_PAD_DEBUG=1`, press
-the buttons, read the raw index at the top of the screen and set the
-`OD2_BTN_*` lines. `log.txt` names the pad and the mapping in use.
+
+**Custom bindings make it hard to get back into Mapping?** Add
+`OD2_SAFE_BINDINGS=1` to the installed `decks4all/pad.conf` and relaunch,
+or set the environment variable when starting the desktop executable.
+This launch uses defaults without overwriting `mapping.conf`. Remove the
+override and relaunch to use your saved profile again. To reset outside the
+app, close it and move `mapping.conf` aside; the next launch uses defaults.
+
+**Physical buttons feel swapped even with default bindings?** Device
+calibration is separate from remapping actions. Check the pad mode in
+`log.txt`. In `pad.conf`, `OD2_PAD=gc` forces SDL GameController mode;
+`OD2_PAD=native` selects raw joystick input. For native calibration,
+set `OD2_PAD_DEBUG=1`, press the buttons and use the raw indices shown on
+screen to adjust the corresponding `OD2_BTN_*` lines. Remove the debug
+setting when done. Neither pad mode selects the stick layout.
 
 Credits and licences: Settings > Credits. SDL2 (zlib licence), dr_libs
 (public domain / MIT-0), stb_truetype and stb_image_write (public domain /

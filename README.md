@@ -2,8 +2,10 @@
 
 A two-deck, XDJ-style DJ player written in C11 on SDL2.
 
-- Made for 720x720 (should adapt to others) Linux handhelds and tuned on the Anbernic R36 Ultra
+- Made for 720x720 Linux handhelds and tuned on the Anbernic R36 Ultra
   (RK3326, 4x Cortex-A35, Mali-G31, ROCKNIX). Packaged for PortMaster.
+- Includes a single-stick layout for the Anbernic RG40XX V on KNULLI
+  (640×480). Press SELECT on its own to switch which deck the stick controls.
 - Also runs on Windows, macOS and Linux desktops.
 
 Created by **Kim Schultz** · @kimschultz.jpg · kimschultz.com.br
@@ -51,7 +53,10 @@ Ideas and feature wishes are welcome too. Thank you for playing with it!
 - **Mixer:** HPF lock, FX lock and backspin (stick + SELECT), five crossfader curves; three skins (REGULAR, DESKTOP 95, FRUTIGER AERO) with 17 colour palettes and 8 waveform colour sets, chosen separately.
 - **Beat grid editor** for each track: bar count, offset, BPM, metronome and a drift check.
 - **Folder browser:** browse the whole storage (other SD cards, USB sticks, any disk); sort by name, artist, BPM, key, length or not-played; tracks played in this set are ticked; BPM range per folder.
-- **Button & MIDI mapping:** three pad layers (plain, hold SELECT, hold START) and MIDI learn. MIDI works on Linux, Windows and macOS.
+- **Input mapping:** independent pad and keyboard bindings for Decks, Browse,
+  Settings and Grid Editor; untimed button learn, optional sequential layers
+  and digital alternatives to stick input. Deck MIDI learn works on Linux,
+  Windows and macOS.
 - **Audio routing:**
   - stereo, split cue, a 4-channel interface, or two devices
   - per-deck headphone cue, and the headphones play the master while no cue is on (optional)
@@ -72,6 +77,7 @@ Ideas and feature wishes are welcome too. Thank you for playing with it!
 | Source | `decks4all-1.2-source.zip` / `.tar.gz` | see `docs/BUILDING.md` |
 
 How to play: [`port/decks4all/CONTROLS.md`](port/decks4all/CONTROLS.md).
+On KNULLI, see the [RG40XX V install and control check](port/decks4all/CONTROLS.md#rg40xx-v-on-knulli).
 
 ## For developers
 | Document | What it covers |
