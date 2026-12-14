@@ -9,6 +9,7 @@
  * "key = value" lines: unknown keys are skipped, missing ones keep their
  * default, so old and new versions can share one file. */
 #include "od2.h"
+#include "access_ui.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,12 +23,14 @@ Settings g_set = { 0, 60, 600, 0, 1, 16, 1, 0, 6, 0, { { FX_HPF, FX_LPF }, { FX_
                    0, 0,                    /* look: palette, waveform colours (skin is the first field) */
                    BACKDROP_PILLS };        /* FRUTIGER AERO background */
 const char *STEM_FADE_NAMES[NSTEMFADE] = { "QUICK (15 ms)", "1/4 BEAT", "1/2 BEAT", "1 BEAT", "2 BEATS" };
+int g_access_readable, g_access_toast_ms = 1600, g_access_repeat, g_access_layer_mode;
 static char g_path[1100];
 
 static const int FPS_V[]   = { 30, 60 };
 static const int HPF_V[]   = { 300, 400, 600, 800, 1000, 1500 };
 static const int RANGE_V[] = { 6, 10, 16, 100 };
 static const int ZOOM_V[]  = { 2, 3, 4, 6, 8, 12, 16 };
+static const int TOAST_V[] = { 1600, 3200, 6400 };
 #define N(a) ((int)(sizeof a / sizeof a[0]))
 
 static const char *NAMES[NSETTINGS] = {       /* the list's labels, by row (od2.h) */
@@ -140,7 +143,9 @@ void settings_change(int i, int dir) {
     }
     case SET_MAPPING: case SET_AUDIO: case SET_CREDITS: case SET_GAIN: case SET_STEMS: case SET_LAYOUT:
         g_ui.sub = i == SET_MAPPING ? 1 : i == SET_AUDIO ? 2 : i == SET_GAIN ? 4 : i == SET_STEMS ? 5 : i == SET_LAYOUT ? 6 : 3;
-        g_ui.sub_sel = 0; g_ui.sub_scroll = 0; g_ui.map_confirm = 0; return;
+        g_ui.sub_sel = 0; g_ui.sub_scroll = 0;
+        if (i == SET_MAPPING) ui_mapping_open();
+        return;
     }
     apply(i);
 }
@@ -203,6 +208,10 @@ void settings_load(const char *data_dir) {
             else if (!strcmp(k, "layout_eq")) g_set.lay_eq = v != 0;
             else if (!strcmp(k, "layout_hint_lines")) g_set.lay_hints = v != 0;
             else if (!strcmp(k, "layout_stem_lanes")) g_set.lay_lanes = v != 0;
+            else if (!strcmp(k, "access_readable")) g_access_readable = v != 0;
+            else if (!strcmp(k, "access_toast_ms")) g_access_toast_ms = step(TOAST_V, N(TOAST_V), clampi(v, 1600, 6400), 0);
+            else if (!strcmp(k, "access_repeat")) g_access_repeat = v >= ACCESS_REPEAT_NORMAL && v <= ACCESS_REPEAT_OFF ? v : ACCESS_REPEAT_NORMAL;
+            else if (!strcmp(k, "access_layer_mode")) g_access_layer_mode = v >= ACCESS_LAYER_HOLD && v <= ACCESS_LAYER_LATCHED ? v : ACCESS_LAYER_HOLD;
         }
         fclose(f);
         od2_log("settings: loaded %s", g_path);
@@ -234,6 +243,8 @@ void settings_save(void) {
     fprintf(f, "stems = %d\nstem_mute_fade = %d\nstem_mutes_stay = %d\n", g_set.stems_on, g_set.stem_fade, g_set.stem_keep);
     fprintf(f, "layout_stem_faders = %d\nlayout_eq = %d\nlayout_hint_lines = %d\nlayout_stem_lanes = %d\n",
             g_set.lay_stem_faders, g_set.lay_eq, g_set.lay_hints, g_set.lay_lanes);
+    fprintf(f, "access_readable = %d\naccess_toast_ms = %d\naccess_repeat = %d\naccess_layer_mode = %d\n",
+            g_access_readable, g_access_toast_ms, g_access_repeat, g_access_layer_mode);
     fprintf(f, "out_dev = %s\ncue_dev = %s\n", g_set.out_dev, g_set.cue_dev);
     fclose(f);
     od2_log("settings: saved");
@@ -385,13 +396,37 @@ static const char *LAYOUT_NAMES[NLAYOUTROWS] = {
     "Stem faders (in place of the EQ on a stem deck)", "EQ bars (HI / MID / LOW)",
     "Hint lines at the bottom (cheat sheet)", "Stem lanes in the waveform",
 };
-const char *layout_row_name(int i) { return i >= 0 && i < NLAYOUTROWS ? LAYOUT_NAMES[i] : ""; }
+static const char *ACCESS_NAMES[ACCESS_LAYOUT_ROWS] = {
+    "Larger, high-contrast text", "Notification duration", "Navigation repeat", "Layer activation",
+};
+const char *layout_row_name(int i) {
+    if (i < 0 || i >= NLAYOUTROWS + ACCESS_LAYOUT_ROWS) return "";
+    return i < NLAYOUTROWS ? LAYOUT_NAMES[i] : ACCESS_NAMES[i - NLAYOUTROWS];
+}
 void layout_row_value(int i, char *b, size_t n) {
+    if (i >= NLAYOUTROWS) {
+        switch (i - NLAYOUTROWS) {
+        case 0: snprintf(b, n, "%s", g_access_readable ? "ON" : "OFF"); break;
+        case 1: snprintf(b, n, "%.1f s", g_access_toast_ms / 1000.0); break;
+        case 2: snprintf(b, n, "%s", g_access_repeat == ACCESS_REPEAT_OFF ? "OFF" : g_access_repeat == ACCESS_REPEAT_SLOW ? "SLOW" : "NORMAL"); break;
+        case 3: snprintf(b, n, "%s", g_access_layer_mode == ACCESS_LAYER_LATCHED ? "LATCHED" : g_access_layer_mode == ACCESS_LAYER_ONESHOT ? "ONE-SHOT" : "HOLD"); break;
+        default: b[0] = 0; break;
+        }
+        return;
+    }
     int v = i == 0 ? g_set.lay_stem_faders : i == 1 ? g_set.lay_eq : i == 2 ? g_set.lay_hints : g_set.lay_lanes;
     snprintf(b, n, "%s", v ? "SHOWN" : "HIDDEN");
 }
 void layout_row_change(int i, int dir) {
-    (void)dir;
+    if (i >= NLAYOUTROWS) {
+        switch (i - NLAYOUTROWS) {
+        case 0: g_access_readable = !g_access_readable; break;
+        case 1: g_access_toast_ms = step(TOAST_V, N(TOAST_V), g_access_toast_ms, dir); break;
+        case 2: g_access_repeat = clampi(g_access_repeat + dir, ACCESS_REPEAT_NORMAL, ACCESS_REPEAT_OFF); break;
+        case 3: g_access_layer_mode = clampi(g_access_layer_mode + dir, ACCESS_LAYER_HOLD, ACCESS_LAYER_LATCHED); break;
+        }
+        return;
+    }
     int *v = i == 0 ? &g_set.lay_stem_faders : i == 1 ? &g_set.lay_eq : i == 2 ? &g_set.lay_hints : &g_set.lay_lanes;
     *v = !*v;
 }
