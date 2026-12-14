@@ -2802,7 +2802,14 @@ static void map_panel(int hint_y) {
                      MAP_DEVICE[g_map_ui.device], g_map_ui.device == MAP_MIDI ? "" : " / ",
                      g_map_ui.device == MAP_MIDI ? "" : MAP_LAYER[g_map_ui.layer]);
             text_fit(F_SEMI, fs, x + 18, y + 166, w - 36, fg, b);
-            if (g_map_ui.device == MAP_PAD) text(F_SEMI, fs, x + 18, y + 208, fg, "To cancel with the gamepad, press B, then B again.");
+            if (g_map_ui.device == MAP_PAD) {
+                int c;
+                if (input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_B), 0, NULL, &c) ||
+                    input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_START), 0, NULL, &c)) {
+                    snprintf(b, sizeof b, "To cancel with the gamepad, press %s twice.", code_label(0, c));
+                    text_fit(F_SEMI, fs, x + 18, y + 208, w - 36, fg, b);
+                }
+            }
         } else {
             if (g_map_ui.op == MAP_CLEAR) snprintf(next, sizeof next, "Unbound");
             else if (g_map_ui.device == MAP_MIDI && mapping_midi_pending(&midi)) midi_bind_text(&midi, next, sizeof next);
@@ -2818,7 +2825,14 @@ static void map_panel(int hint_y) {
         text_fit(F_SEMI, fs, x + 18, y + 206, w - 36, fg, b);
     }
     if (g_map_ui.message[0]) text_fit(F_SEMI, fs, x + 18, y + 234, w - 36, fg, g_map_ui.message);
-    snprintf(b, sizeof b, "%s cancels", cancel);
+    if (g_map_ui.stage == MAP_CAPTURE && g_map_ui.device == MAP_PAD) snprintf(b, sizeof b, "Esc cancels");
+    else if (g_map_ui.stage == MAP_CAPTURE && g_map_ui.device == MAP_KEY) {
+        int c;
+        if (input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_B), 0, NULL, &c) ||
+            input_binding(IC_MAPPING, IA_UI(LAYER_PLAIN, B_START), 0, NULL, &c))
+            snprintf(b, sizeof b, "Esc or gamepad %s cancels", code_label(0, c));
+        else snprintf(b, sizeof b, "Esc cancels");
+    } else snprintf(b, sizeof b, "%s cancels", cancel);
     text_fit(F_SEMI, fs, x + 18, y + 288, w - 36, fg, b);
 }
 
