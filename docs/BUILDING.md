@@ -29,7 +29,9 @@ sets the music and data folders. See the [KNULLI install and validation
 steps](../port/decks4all/CONTROLS.md#rg40xx-v-on-knulli) for the RG40XX V.
 
 To check the package without a handheld, run `make test` for a host smoke
-test and `make port` for the cross-build. Use `unzip -t
+test, `make test-input` for bindings and pad/keyboard workflows, and
+`./test/launcher-profile.sh` for the KNULLI launcher fixtures. Run
+`make port` for the cross-build and use `unzip -t
 dist/decks4all-1.2-PortMaster.zip` to check archive integrity and inspect
 the archive for the launcher, `decks4all/decks4all.aarch64`, `pad.conf`
 and `CONTROLS.md`. Use `readelf -h -d -V build/decks4all.aarch64` to check

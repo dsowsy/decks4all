@@ -303,7 +303,8 @@ stick moves through the same share of the fader at every pitch range, so
 - **Stem mutes on a new track** -- ALL STEMS BACK ON, or STAY AS THEY WERE.
 
 ## Layout (Settings > Layout)
-Only what the deck screen shows; hidden controls keep working from the pad
+Choose what the deck screen shows, or adjust the accessibility and stick
+settings below those rows. Hidden deck controls keep working from the pad
 and MIDI.
 - **Stem faders** (in place of the EQ on a stem deck) -- SHOWN / HIDDEN.
 - **EQ bars (HI / MID / LOW)** -- SHOWN / HIDDEN.
