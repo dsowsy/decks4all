@@ -4,6 +4,12 @@ Everything builds from one `Makefile`. The handheld, Linux and Windows
 packages are made on Linux (Debian/Ubuntu commands shown); the macOS app is
 made on a Mac.
 
+The RG40XX V port is based on the source archive attached to the upstream
+[1.3.4 release](https://github.com/kimschultzdev/decks4all/releases/tag/1.3.4).
+Use the attached `decks4all-1.34-source.tar.gz` when comparing upstream
+builds: the automatic GitHub source archive for the tag contains 1.2.
+Upstream uses `1.34` in the application and package filenames.
+
 ## Quick desktop build (any Linux, for development)
 
     sudo apt install build-essential libsdl2-dev
@@ -14,7 +20,7 @@ made on a Mac.
 ## Handheld (PortMaster, aarch64)
 
     sudo apt install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu zip
-    make port                         # -> dist/decks4all-1.2-PortMaster.zip
+    make port                         # -> dist/decks4all-1.34-PortMaster.zip
 
 `cross/` holds the SDL2 headers and an aarch64 `libSDL2-2.0.so.0` to link
 against; at run time the handheld's own SDL2 is used. Use your own sysroot
@@ -32,7 +38,7 @@ To check the package without a handheld, run `make test` for a host smoke
 test, `make test-input` for bindings and pad/keyboard workflows, and
 `./test/launcher-profile.sh` for the KNULLI launcher fixtures. Run
 `make port` for the cross-build and use `unzip -t
-dist/decks4all-1.2-PortMaster.zip` to check archive integrity and inspect
+dist/decks4all-1.34-PortMaster.zip` to check archive integrity and inspect
 the archive for the launcher, `decks4all/decks4all.aarch64`, `pad.conf`
 and `CONTROLS.md`. Use `readelf -h -d -V build/decks4all.aarch64` to check
 the ELF architecture, dependencies and symbol versions against the target
@@ -44,7 +50,7 @@ checks do not replace launching and testing the port on the device.
 ## Linux desktop (x86_64)
 
     pip install ziglang               # optional, recommended: old-glibc build
-    make linux                        # -> dist/decks4all-1.0-Linux-x86_64.tar.gz
+    make linux                        # -> dist/decks4all-1.34-Linux-x86_64.tar.gz
 
 With zig available, the binary is built against glibc 2.27, so it runs on
 Ubuntu 18.04 / Debian 10 / Fedora 28 and newer. Without zig it is built
@@ -55,7 +61,7 @@ package (2.0.18 or newer).
 
     sudo apt install gcc-mingw-w64-x86-64 zip
     make fetch-sdl-windows            # once: SDL2 MinGW development files into cross/windows/
-    make windows                      # -> dist/decks4all-1.0-Windows.zip
+    make windows                      # -> dist/decks4all-1.34-Windows.zip
 
 The result is one self-contained `.exe` (SDL2 linked statically; only
 Windows' own DLLs are used). `platform/windows/decks4all.rc` adds the icon,
@@ -86,8 +92,8 @@ SDK, the script rebuilds without MIDI and says so.
 
 ## Source archives and the Mac kit
 
-    make source                       # -> dist/decks4all-1.0-source.zip / .tar.gz
-                                      #    dist/decks4all-1.0-macOS.zip (the same, as a Mac build kit)
+    make source                       # -> dist/decks4all-1.34-source.zip / .tar.gz
+                                      #    dist/decks4all-1.34-macOS.zip (the same, as a Mac build kit)
 
 Package names: `decks4all-<version>-<platform>`. The PortMaster zip keeps
 `"name": "decks4all.zip"` in `port.json` (PortMaster's id for the port).

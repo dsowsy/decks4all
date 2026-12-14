@@ -36,6 +36,8 @@ static void defaults(void) {
     assert(input_lookup(IC_EDITOR, LAYER_PLAIN, 1, SDLK_LSHIFT) == IA_SELECT_LAYER);
     assert(input_lookup(IC_SETTINGS, LAYER_PLAIN, 1, SDLK_RETURN) == P(START));
     assert(!input_binding(IC_DECK, IA_JOG_LEFT, 0, NULL, NULL));
+    check_binding(IC_DECK, ACT_HOT5, 0, LAYER_START, B_Y);
+    check_binding(IC_DECK, ACT_A_STEM_BAS, 0, LAYER_START, B_L1);
     for (int c = IC_DECK; c < IC_COUNT; c++) {
         int rows = 0;
         for (int a; (a = input_action_at(c, rows)); rows++) {
@@ -201,6 +203,32 @@ int main(void) {
     mapping_save();
     read_file(path, after, sizeof after);
     assert(!strcmp(before, after));
+
+    /* A saved 1.2 layout can still use the face buttons for stems. The 1.34
+     * Single Deck profile has different defaults and must not edit that file. */
+    assert(unsetenv("OD2_SAFE_BINDINGS") == 0);
+    write_file(path, "start_layer_saved 1\npad plain START BROWSER\npad start Y A_STEM_VOC\n");
+    mapping_load(dir);
+    assert(input_lookup(IC_DECK, LAYER_START, 0, B_Y) == ACT_A_STEM_VOC);
+    read_file(path, before, sizeof before);
+    map_single = 1;
+    mapping_load(dir);
+    check_binding(IC_DECK, ACT_HOT5, 0, LAYER_START, B_Y);
+    check_binding(IC_DECK, ACT_A_PLAY, 0, LAYER_PLAIN, B_A);
+    assert(input_assign(IC_DECK, ACT_A_PLAY, LAYER_PLAIN, 1, SDLK_F4, 0, msg, sizeof msg) == 1);
+    mapping_save();
+    mapping_load(dir);
+    check_binding(IC_DECK, ACT_A_PLAY, 1, LAYER_PLAIN, SDLK_F4);
+    read_file(path, after, sizeof after);
+    assert(!strcmp(before, after));
+    map_single = 0;
+    mapping_load(dir);
+    assert(input_lookup(IC_DECK, LAYER_START, 0, B_Y) == ACT_A_STEM_VOC);
+    assert(input_lookup(IC_DECK, LAYER_PLAIN, 1, SDLK_F4) != ACT_A_PLAY);
+    char single[128];
+    snprintf(single, sizeof single, "%s/mapping-single.conf", dir);
+    assert(unlink(single) == 0);
+
     assert(unlink(path) == 0 && rmdir(dir) == 0);
     puts("binding model: ok");
     return 0;

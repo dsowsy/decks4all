@@ -42,6 +42,25 @@ double now_seconds(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 #endif
 }
+
+/* SDL_Delay is intentionally coarse on handheld Linux: asking it for one
+ * millisecond can sleep for 2--4 ms and makes the jog/waveform frame cadence
+ * visibly uneven. Sleep while there is useful work left, then finish the last
+ * couple of milliseconds with a short monotonic spin. Audio remains in SDL's
+ * callback thread; this only stabilizes the UI pacing deadline. */
+static void pace_until(double deadline) {
+    for (;;) {
+        double left = deadline - now_seconds();
+        if (left <= 0) return;
+        if (left > 0.002) {
+            Uint32 ms = (Uint32)((left - 0.001) * 1000.0);
+            if (ms > 0) { SDL_Delay(ms); continue; }
+        }
+        /* A bounded sub-millisecond spin avoids SDL timer quantization. */
+        while (now_seconds() < deadline) { }
+        return;
+    }
+}
 void od2_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "[%8.2f] ", now_seconds());
@@ -73,7 +92,7 @@ static double g_start;
 static float  g_inv[4];
 static SDL_Joystick *g_joy;
 static SDL_GameController *g_gc;          /* desktop: any standard gamepad, by position */
-static int g_desktop;                      /* not started by the PortMaster launcher */
+int g_desktop;                             /* not started by the PortMaster launcher */
 static int g_pad_native;                   /* raw joystick indices (ROCKNIX map / pad.conf) */
 int g_single_stick, g_stick_focus, g_fine_scrub; /* read by UI */
 static int g_stick_disabled, g_stick_swap;
@@ -150,10 +169,16 @@ static int stick_screen(void) {
 
 static void browse_to(const char *dir, const char *select_path);
 static void load_to(int k) {
+    int reference=g_set.single==1 && k==1;
+    if (layout_single_deck()) k = 0;
     if (g_lib.n == 0) return;
     if (g_lib.e[g_ui.sel].kind != LIB_TRACK) {         /* a folder: open it */
         char p[1024]; snprintf(p, sizeof p, "%s", g_lib.e[g_ui.sel].path);
         browse_to(p, NULL); return;
+    }
+    if (reference) {
+        guide_select(g_lib.e[g_ui.sel].path,g_lib.e[g_ui.sel].title);
+        g_ui.browser=0; return;
     }
     Deck *d = &g_eng.deck[k];
     if (d->playing) { ui_toast("DECK %c is playing -- pause it to load", 'A' + k); return; }
@@ -163,6 +188,24 @@ static void load_to(int k) {
     g_pending_cue[k] = 1;
     g_ui.browser = 0;
     ui_toast("DECK %c: %s", 'A' + k, e->title);
+}
+static void service_remote_library_request(void) {
+    if (g_set.sharing != 3 || remote_library_client()) return;
+    int ix=link_remote_library_take_request(); if (ix<0) return;
+    if(ix>=g_lib.n) return;
+    if(g_lib.e[ix].kind!=LIB_TRACK) {
+        char dir[1024];
+        snprintf(dir,sizeof dir,"%s",g_lib.e[ix].path);
+        browse_to(dir,NULL);
+        return;
+    }
+    int saved=g_ui.sel, browser=g_ui.browser;
+    g_ui.sel=ix; load_to(link_remote_library_request_deck());
+    g_ui.sel=saved; g_ui.browser=browser;
+}
+void remote_grid_open(int row) {
+    if (!library_host() || row<0 || row>=g_lib.n || g_lib.e[row].kind!=LIB_TRACK) return;
+    editor_open(g_lib.e[row].path,g_cache);
 }
 
 /* re-sort the folder, keeping the highlighted entry under the cursor */
@@ -183,6 +226,35 @@ static void browser_resort_when_analysed(void) {
 }
 
 static void browser_press(int b, int layer) {
+    if (layer == LAYER_SELECT && b == B_R2) {
+        playlist_export_json(); playlist_export_rekordbox();
+        ui_toast("PLAYLIST EXPORTED (JSON + REKORDBOX)");
+        return;
+    }
+    if (remote_library_client()) {
+        int n = link_remote_library_count();
+        const RemoteLibEntry *entry = link_remote_library_entry(g_ui.sel);
+        const RemoteLibEntry *first = link_remote_library_entry(0);
+        if (b == B_START) g_ui.browser = 0;
+        else if (b == B_R2) g_ui.settings = 1;
+        else if (b == B_UP) g_ui.sel--;
+        else if (b == B_DOWN) g_ui.sel++;
+        else if (b == B_L1) g_ui.sel -= 10;
+        else if (b == B_R1) g_ui.sel += 10;
+        else if (b == B_L2 && entry && entry->kind == LIB_TRACK) {
+            link_remote_command(LINK_CMD_GRID_OPEN, (float)g_ui.sel);
+            ui_toast("OPENING HOST GRID EDITOR");
+        }
+        else if (b == B_LEFT && first && first->kind == LIB_UP)
+            link_remote_library_request(0, assigned_deck_b());
+        else if ((b == B_Y || b == B_B || b == B_RIGHT || b == B_A) && entry) {
+            link_remote_library_request(g_ui.sel, assigned_deck_b());
+            ui_toast(entry->kind == LIB_TRACK ? "LOADING ON HOST" : "OPENING FOLDER");
+        }
+        if (g_ui.sel < 0 || !n) g_ui.sel = 0;
+        else if (g_ui.sel >= n) g_ui.sel = n - 1;
+        return;
+    }
     if (layer == LAYER_SELECT && (b == B_UP || b == B_DOWN)) {
         browser_sort((g_set.sort + (b == B_DOWN ? 1 : NSORT - 1)) % NSORT);
         ui_toast("SORT: %s", SORT_NAMES[g_set.sort]);
@@ -205,13 +277,18 @@ static void browser_press(int b, int layer) {
     case B_Y:     load_to(0); break;
     case B_B:     load_to(1); break;
     case B_X:     deck_play(&g_eng.deck[0]); break;
-    case B_A:     deck_play(&g_eng.deck[1]); break;
+    case B_A:     deck_play(&g_eng.deck[!layout_single_deck()]); break;
     case B_START: g_ui.browser = 0; break;
     case B_R2:    g_ui.settings = 1; break;
-    case B_L2:    if (g_lib.n > 0 && g_lib.e[g_ui.sel].kind == LIB_TRACK) editor_open(g_lib.e[g_ui.sel].path, g_cache); break;
+    case B_L2:
+        if (g_lib.n > 0 && g_lib.e[g_ui.sel].kind == LIB_TRACK) {
+            if (layer == LAYER_SELECT) { if (playlist_add(g_lib.e[g_ui.sel].path,g_lib.e[g_ui.sel].title)) ui_toast("ADDED TO QUICK PLAYLIST"); else ui_toast("ALREADY IN QUICK PLAYLIST"); }
+            else editor_open(g_lib.e[g_ui.sel].path, g_cache);
+        }
+        break;
     }
-    if (g_ui.sel < 0) g_ui.sel = 0;
-    if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
+    if (g_ui.sel < 0 || !g_lib.n) g_ui.sel = 0;
+    else if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
 }
 
 /* ---- settings submenus ------------------------------------------------------- */
@@ -268,10 +345,35 @@ static void rows_menu_press(int b, int n, void (*change)(int, int)) {
     }
 }
 
+static int settings_sub_rows(int sub) {
+    switch (sub) {
+    case 4: return NGAINROWS;
+    case 5: return NSTEMROWS;
+    case 6: return NLAYOUTROWS + ACCESS_LAYOUT_ROWS;
+    case 7: return LINK_ROWS;
+    case 8: return DVS_ROWS;
+    default: return NAUDIO;
+    }
+}
+
+static void settings_move(int dir) {
+    int n = ui_settings_rows();
+    g_ui.set_sel = (g_ui.set_sel + n + dir) % n;
+}
+
+static void settings_display_change(int dir, int confirm) {
+    int setting = ui_settings_entry(g_ui.set_sel);
+    if (setting == NSETTINGS) {
+        if (confirm) { settings_save(); g_quit = 1; }
+    } else if (setting >= 0) settings_change(setting, dir);
+}
+
 static void settings_press(int b) {
     if (g_ui.sub == 1) { mapping_menu_press(b); return; }
-    if (g_ui.sub == 5) { rows_menu_press(b, NSTEMROWS, stem_row_change); return; }
-    if (g_ui.sub == 6) { rows_menu_press(b, NLAYOUTROWS + ACCESS_LAYOUT_ROWS, layout_row_change); return; }
+    if (g_ui.sub >= 5 && g_ui.sub <= 8) {
+        static void (*const change[])(int, int) = { stem_row_change, layout_row_change, link_change, dvs_change };
+        rows_menu_press(b, settings_sub_rows(g_ui.sub), change[g_ui.sub - 5]); return;
+    }
     if (g_ui.sub == 2) { audio_menu_press(b); return; }
     if (g_ui.sub == 4) { gain_menu_press(b); return; }
     if (g_ui.sub == 3) {                               /* credits: scroll, back */
@@ -281,13 +383,10 @@ static void settings_press(int b) {
         return;
     }
     switch (b) {
-    case B_UP:    g_ui.set_sel = (g_ui.set_sel + ui_settings_rows() - 1) % ui_settings_rows(); break;
-    case B_DOWN:  g_ui.set_sel = (g_ui.set_sel + 1) % ui_settings_rows(); break;
-    case B_LEFT:  settings_change(g_ui.set_sel, -1); break;
-    case B_RIGHT: case B_A:
-        if (g_ui.set_sel == NSETTINGS) { settings_save(); g_quit = 1; }
-        else settings_change(g_ui.set_sel, +1);
-        break;
+    case B_UP:    settings_move(-1); break;
+    case B_DOWN:  settings_move(+1); break;
+    case B_LEFT:  settings_display_change(-1, 0); break;
+    case B_RIGHT: case B_A: settings_display_change(+1, 1); break;
     case B_B: case B_R2: case B_START: settings_close(); break;
     }
 }
@@ -301,7 +400,36 @@ static void editor_bpm_step(double d) {
     editor_bpm_set(round((b + d) * 1000) / 1000);
 }
 
+static void editor_clear_hotcues(void) {
+    Uint32 now = input_ticks();
+    if (g_ed.hot_clear_until && !SDL_TICKS_PASSED(now, g_ed.hot_clear_until)) {
+        g_ed.hot_clear_until = 0;
+        editor_hotcue_clear_all();
+    } else {
+        g_ed.hot_clear_until = now + 2200;
+        ui_toast("Press clear again to confirm");
+    }
+}
+
+static void editor_seek_input(double pos) {
+    if (remote_library_client()) link_remote_command(LINK_CMD_GRID_SEEK, (float)pos);
+    else editor_seek(pos);
+}
+
 static void editor_press(int b, int layer) {
+    if (remote_library_client()) {
+        if (b == B_B && layer == LAYER_PLAIN) {
+            link_remote_command(LINK_CMD_GRID_CLOSE,0); g_ed.open=0;
+            g_ed.t=NULL; g_ui.browser=1; return;
+        }
+        link_remote_command(LINK_CMD_GRID_BUTTON, (float)(b | ((layer == LAYER_SELECT) << 8) |
+                            ((layer == LAYER_START) << 9)));
+        return;
+    }
+    if (layer == LAYER_START) {
+        if (b == B_L3) editor_clear_hotcues();
+        return;
+    }
     if (layer == LAYER_SELECT) {
         Track *t = g_ed.t;
         int grid = t && atomic_load(&t->analysed) == 1 && t->bpm > 0;
@@ -338,11 +466,25 @@ static void editor_press(int b, int layer) {
     case B_R2:    editor_seek_beats(+64); break;
     }
 }
+void remote_grid_button(int encoded) {
+    if (!library_host() || !g_ed.open) return;
+    int b = encoded & 255;
+    if (b >= B_COUNT) return;
+    editor_press(b, encoded & 256 ? LAYER_SELECT : encoded & 512 ? LAYER_START : LAYER_PLAIN);
+}
 
 /* held buttons repeat, getting faster; sticks scrub */
 static void editor_continuous(float dt, const float *st) {
     Uint32 now = input_ticks();
-    if (g_active_layer != LAYER_SELECT) {
+    float x = g_single_stick && g_fine_scrub ? 0 : st[0];
+    float fx = g_single_stick ? (g_fine_scrub ? st[0] : 0) : st[2];
+    if (remote_library_client()) {
+        for (int b = B_UP; b <= B_RIGHT; b++)
+            if (g_held[b] && now - g_down_at[b] > 300 && now - g_repeat_at[b] > 90) {
+                g_repeat_at[b] = now;
+                editor_press(b, LAYER_PLAIN);
+            }
+    } else {
         for (int b = B_LEFT; b <= B_RIGHT; b++)
             if (g_held[b] && now - g_down_at[b] > 300 && now - g_repeat_at[b] > 40) {
                 g_repeat_at[b] = now;
@@ -380,9 +522,7 @@ static void editor_continuous(float dt, const float *st) {
                 g_repeat_at[jb[i]] = now; editor_seek_beats(jn[i]);
             }
     }
-    float x = g_single_stick && g_fine_scrub ? 0 : st[0];
-    float fx = g_single_stick ? (g_fine_scrub ? st[0] : 0) : st[2];
-    if (x != 0 || fx != 0) editor_seek(editor_pos() + (x * fabsf(x) * 6.0 + fx * fabsf(fx) * 0.25) * dt);
+    if (x != 0 || fx != 0) editor_seek_input(editor_pos() + (x * fabsf(x) * 6.0 + fx * fabsf(fx) * 0.25) * dt);
 }
 
 
@@ -416,7 +556,7 @@ static void backspin(int k) {
 
 static void select_gestures(void) {
     if (g_stick_neutral_required) return;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < (layout_single_deck() ? 1 : 2); k++) {
         if (g_single_stick && k != g_stick_focus) continue;
         int ax = g_single_stick ? 0 : k * 2;
         float x = axis(ax), y = axis(ax + 1);
@@ -435,6 +575,8 @@ static void select_gestures(void) {
  * binding edits cannot redirect its release or its held behavior. */
 typedef struct {
     int used, keyboard, code, action, layer_key, deferred, semantic_btn, deck;
+    InputContext ctx;
+    int edit_hot, hot_deleted, mix_button, latch_editor_start;
     Uint32 at;
 } HeldInput;
 static HeldInput g_inputs[64];
@@ -444,28 +586,61 @@ static float g_jog_pulse[2];
 static Uint32 g_jog_until[2];
 
 static InputContext input_context(void) {
-    static const InputContext menus[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT };
-    if (g_ui.settings) return menus[g_ui.sub >= 0 && g_ui.sub < 7 ? g_ui.sub : 0];
+    static const InputContext menus[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN,
+                                         IC_STEMS, IC_LAYOUT, IC_LINK, IC_DVS };
+    if (g_ui.settings) return menus[g_ui.sub >= 0 && (size_t)g_ui.sub < sizeof menus / sizeof *menus ? g_ui.sub : 0];
     return g_ed.open ? IC_EDITOR : g_ui.browser ? IC_BROWSE : IC_DECK;
 }
 
+static int held_deck_action(const HeldInput *p) {
+    return p->ctx == IC_DECK && p->action > 0 && p->action < NACT;
+}
+
+static void update_layer_hints(void) {
+    g_ui.select_held = g_active_layer == LAYER_SELECT;
+    g_ui.start_held = g_active_layer == LAYER_START;
+}
+
 static void clear_inputs(void) {
+    int released[NACT] = {0};
     for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
         HeldInput *p = &g_inputs[i];
-        if (p->used && p->action > 0 && p->action < NACT) mapping_action_release(p->action);
+        if (p->used && held_deck_action(p) && !released[p->action]++) mapping_action_release(p->action);
         p->action = p->deferred = p->layer_key = 0;
-        p->semantic_btn = -1;
+        p->semantic_btn = p->mix_button = -1;
+        p->edit_hot = p->hot_deleted = 0;
     }
     memset(g_held, 0, sizeof g_held);
+    memset(g_ui.pad_held, 0, sizeof g_ui.pad_held);
     g_jog_pulse[0] = g_jog_pulse[1] = 0;
     g_active_layer = g_layer_latched = g_select_alone = 0;
     g_stick_neutral_required = 1;
+    update_layer_hints();
+}
+
+void input_mapping_profile(int single) {
+    if (map_single == !!single) return;
+    clear_inputs();
+    mapping_midi_learn(-1);
+    mapping_save();
+    map_single = !!single;
+    mapping_load(g_data);
+}
+
+static void sync_layout_mapping(void) {
+    if (layout_single_deck()) {
+        g_stick_focus = 0;
+        g_pending_cue[1] = 0;
+    }
+    if (input_context() != IC_MAPPING && map_single != !!layout_single_deck())
+        input_mapping_profile(layout_single_deck());
 }
 
 static void input_context_change(InputContext before) {
     InputContext after = input_context();
     if (before == after) return;
     clear_inputs();
+    sync_layout_mapping();
     if (after == IC_MAPPING) ui_mapping_open();
 }
 
@@ -477,16 +652,30 @@ static void cancel_inputs(void) {
 
 static void layer_update(void) {
     g_active_layer = g_layer_latched;
-    if (g_access_layer_mode) return;
-    for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
-        if (g_inputs[i].layer_key == LAYER_SELECT) { g_active_layer = LAYER_SELECT; break; }
-        if (g_inputs[i].layer_key == LAYER_START) g_active_layer = LAYER_START;
-    }
+    if (!g_access_layer_mode)
+        for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
+            if (g_inputs[i].layer_key == LAYER_SELECT) { g_active_layer = LAYER_SELECT; break; }
+            if (g_inputs[i].layer_key == LAYER_START) g_active_layer = LAYER_START;
+        }
+    update_layer_hints();
 }
 
 static void focus_switch(void) {
+    if (layout_single_deck()) return;
     g_stick_focus ^= 1;
     if (!stick_centered()) g_stick_neutral_required = 1;
+}
+
+static void focused_tempo(Deck *d, float delta) {
+    if (remote_library_client()) link_remote_command(LINK_CMD_TEMPO, delta);
+    else deck_tempo_nudge(d, delta);
+}
+
+static void focused_volume(Deck *d, float delta) {
+    if (layout_single_deck()) {
+        int i = assigned_deck_b() ? 9 : 4;
+        mixer_set(i, mixer_value(i) + delta);
+    } else d->volume = fmaxf(0, fminf(1, d->volume + delta));
 }
 
 static void perform_input(InputContext ctx, int a) {
@@ -502,8 +691,8 @@ static void perform_input(InputContext ctx, int a) {
         g_jog_pulse[g_stick_focus] = a == IA_JOG_LEFT ? -.45f : .45f;
         g_jog_until[g_stick_focus] = input_ticks() + 80;
         return;
-    case IA_TEMPO_DOWN: case IA_TEMPO_UP: deck_tempo_nudge(d, a == IA_TEMPO_UP ? .001 : -.001); return;
-    case IA_VOL_DOWN: case IA_VOL_UP: d->volume = fmaxf(0, fminf(1, d->volume + (a == IA_VOL_UP ? .05f : -.05f))); return;
+    case IA_TEMPO_DOWN: case IA_TEMPO_UP: focused_tempo(d, a == IA_TEMPO_UP ? .001f : -.001f); return;
+    case IA_VOL_DOWN: case IA_VOL_UP: focused_volume(d, a == IA_VOL_UP ? .05f : -.05f); return;
     case IA_FX_DOWN: case IA_FX_UP:
         g_digital_fx[g_stick_focus] = fmaxf(-1, fminf(1, g_digital_fx[g_stick_focus] + (a == IA_FX_UP ? .1f : -.1f)));
         if (fabsf(g_digital_fx[g_stick_focus]) < .001f) g_digital_fx[g_stick_focus] = 0;
@@ -515,7 +704,7 @@ static void perform_input(InputContext ctx, int a) {
     }
     case IA_BACKSPIN: backspin(g_stick_focus); return;
     case IA_SEEK_BACK: case IA_SEEK_FWD:
-        if (ctx == IC_EDITOR) editor_seek(editor_pos() + (a == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .025 : .5));
+        if (ctx == IC_EDITOR) editor_seek_input(editor_pos() + (a == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .025 : .5));
         return;
     }
     if (ctx == IC_DECK) {
@@ -530,6 +719,24 @@ static void perform_input(InputContext ctx, int a) {
 
 static int emergency_key(int keyboard, int code) {
     return keyboard ? input_legacy_button(code) : code;
+}
+
+static int mixer_button(int a) {
+    switch (a) {
+    case ACT_XF_LEFT: return B_LEFT; case ACT_XF_RIGHT: return B_RIGHT;
+    case ACT_ZOOM_IN: return B_UP; case ACT_ZOOM_OUT: return B_DOWN;
+    default: return -1;
+    }
+}
+
+static void mixer_direction(int b) {
+    if (b == B_LEFT || b == B_RIGHT) {
+        int count = mixer_count();
+        g_ui.mix_sel = (g_ui.mix_sel + count + (b == B_LEFT ? -1 : 1)) % count;
+    } else {
+        int i = g_ui.mix_sel;
+        mixer_set(i, mixer_value(i) + (b == B_UP ? .025f : -.025f));
+    }
 }
 
 static void input_event(int keyboard, int code, int down) {
@@ -564,11 +771,29 @@ static void input_event(int keyboard, int code, int down) {
             for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
                 if (g_inputs[i].used && g_inputs[i].semantic_btn == old.semantic_btn) g_held[old.semantic_btn] = 1;
         }
-        if (old.action > 0 && old.action < NACT && ctx == IC_DECK) {
+        if (held_deck_action(&old)) {
             int still_held = 0;
             for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
-                still_held |= g_inputs[i].used && g_inputs[i].action == old.action;
+                still_held |= g_inputs[i].used && held_deck_action(&g_inputs[i]) && g_inputs[i].action == old.action;
             if (!still_held) mapping_action_release(old.action);
+        }
+        if (ctx == IC_EDITOR && old.ctx == IC_EDITOR &&
+            old.action >= IA_UI(LAYER_START, 0) && old.action <= IA_UI(LAYER_START, B_COUNT - 1)) {
+            int b = (old.action - 1) % B_COUNT;
+            int slot = old.edit_hot - 1;
+            int still_held = 0;
+            for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+                still_held |= g_inputs[i].used && g_inputs[i].ctx == IC_EDITOR && g_inputs[i].action == old.action;
+            g_ui.pad_held[b] = still_held;
+            if (!still_held && slot >= 0) {
+                if (remote_library_client()) link_remote_command(
+                    input_ticks() - old.at >= 650 ? LINK_CMD_GRID_HOT_DELETE : LINK_CMD_GRID_HOT_SET, (float)slot);
+                else if (!old.hot_deleted) {
+                    if (input_ticks() - old.at >= 650 && (g_ed.cues.mask & (1u << slot)))
+                        editor_hotcue_delete(slot);
+                    else editor_hotcue(slot);
+                }
+            }
         }
         if (old.layer_key == LAYER_SELECT && !g_access_layer_mode) {
             if (g_select_alone && g_select_screen == stick_screen() && stick_centered()) {
@@ -578,9 +803,14 @@ static void input_event(int keyboard, int code, int down) {
             g_select_alone = 0;
         }
         layer_update();
-        if (old.deferred && !g_start_used && ctx == IC_DECK) {
-            perform_input(ctx, old.deferred);
-            if (old.deferred < NACT) mapping_action_release(old.deferred);
+        if (old.deferred && !g_start_used && ctx == old.ctx) {
+            if (input_ticks() - old.at < 300) {
+                perform_input(ctx, old.deferred);
+                if (ctx == IC_DECK && old.deferred < NACT) mapping_action_release(old.deferred);
+            } else if (old.latch_editor_start) {
+                g_layer_latched = g_layer_latched == LAYER_START ? LAYER_PLAIN : LAYER_START;
+                layer_update();
+            }
         }
         input_context_change(ctx);
         return;
@@ -588,7 +818,7 @@ static void input_event(int keyboard, int code, int down) {
     if (p || !free_slot) return;
     p = free_slot;
     *p = (HeldInput){ .used = 1, .keyboard = keyboard, .code = code, .semantic_btn = -1,
-                      .deck = g_stick_focus, .at = input_ticks() };
+                      .ctx = ctx, .deck = g_stick_focus, .mix_button = -1, .at = input_ticks() };
     if ((key == B_START && held_select) || (key == B_SELECT && held_start)) {
         perform_input(ctx, IA_QUIT);
         return;
@@ -599,11 +829,22 @@ static void input_event(int keyboard, int code, int down) {
         return;
     }
     int b = code;
-    if (!keyboard && g_single_stick && b == B_L3 && ctx == IC_DECK && g_stick_focus) b = B_R3;
+    if (!keyboard && g_single_stick && b == B_L3 && ctx == IC_DECK &&
+        !layout_single_deck() && g_stick_focus) b = B_R3;
     int a = input_lookup(ctx, g_active_layer, keyboard, b);
     int plain = input_lookup(ctx, LAYER_PLAIN, keyboard, b);
     if (plain == IA_SELECT_LAYER || plain == IA_START_LAYER) a = plain;
-    int start_tap = ctx == IC_DECK && (!g_active_layer || a == IA_START_LAYER) ? input_start_tap(keyboard, b) : 0;
+    int start_tap = (!g_active_layer || a == IA_START_LAYER ||
+                     (ctx == IC_EDITOR && a == IA_UI(LAYER_PLAIN, B_START))) ?
+                    input_context_start_tap(ctx, keyboard, b) : 0;
+    if (start_tap && ctx == IC_EDITOR && g_access_layer_mode) {
+        /* Keep START tap as preview. In one-shot/latch, hold and release
+         * START to arm hotcues for a subsequent, separate button press. */
+        p->deferred = start_tap;
+        p->latch_editor_start = 1;
+        g_start_used = g_select_alone = 0;
+        return;
+    }
     if (start_tap && !g_access_layer_mode) a = IA_START_LAYER;
     if (start_tap && g_access_layer_mode) a = start_tap;
     if (a == IA_START_LAYER || a == IA_SELECT_LAYER) {
@@ -630,6 +871,7 @@ static void input_event(int keyboard, int code, int down) {
     g_select_alone = 0;
     g_start_used = 1;
     if (!a) return;
+    int layer = g_active_layer;
     if (g_access_layer_mode == ACCESS_LAYER_ONESHOT && g_layer_latched) {
         g_layer_latched = 0;
         layer_update();
@@ -639,11 +881,21 @@ static void input_event(int keyboard, int code, int down) {
         p->semantic_btn = n;
         g_held[n] = 1; g_down_at[n] = g_repeat_at[n] = p->at;
     }
+    if (ctx == IC_DECK && layer == LAYER_PLAIN && g_ui.mixer_open && layout_single_deck() && !g_set.hide_mixer) {
+        p->mix_button = mixer_button(a);
+        if (p->mix_button >= 0) { mixer_direction(p->mix_button); return; }
+    }
     p->action = a;
+    if (ctx == IC_EDITOR && a >= IA_UI(LAYER_START, 0) && a <= IA_UI(LAYER_START, B_COUNT - 1)) {
+        int n = (a - 1) % B_COUNT;
+        g_ui.pad_held[n] = 1;
+        p->edit_hot = input_editor_hotcue_slot(a) + 1;
+        if (p->edit_hot) return;
+    }
     int cue_already_held = 0;
     if (ctx == IC_DECK && (a == ACT_A_CUE || a == ACT_B_CUE))
         for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
-            cue_already_held |= &g_inputs[i] != p && g_inputs[i].used && g_inputs[i].action == a;
+            cue_already_held |= &g_inputs[i] != p && g_inputs[i].used && held_deck_action(&g_inputs[i]) && g_inputs[i].action == a;
     if (!cue_already_held) perform_input(ctx, a);
     input_context_change(ctx);
 }
@@ -686,6 +938,7 @@ static void continuous(float dt) {
     }
     for (int k = 0; k < 2; k++) {
         Deck *d = &g_eng.deck[k];
+        if (k && layout_single_deck()) continue;
         float x = st[k * 2], y = st[k * 2 + 1];
         if (g_single_stick && stick_screen() == 0) {
             x = k == g_stick_focus ? st[0] : 0;
@@ -704,13 +957,20 @@ static void continuous(float dt) {
                 while (acc >= 1) { g_ui.sel++; acc -= 1; }
                 while (acc <= -1) { g_ui.sel--; acc += 1; }
             }
-        } else if (g_active_layer == LAYER_SELECT) {
+        } else if (g_active_layer == LAYER_SELECT && (!layout_single_deck() || g_single_stick)) {
             d->jog = 0;
-            if (x != 0) deck_tempo_nudge(d, 0.04 * (d->range / 0.16) * x * x * x * dt);
-            if (y != 0) { d->volume -= y * 0.9f * dt; if (d->volume < 0) d->volume = 0; if (d->volume > 1) d->volume = 1; }
+            if (x != 0) focused_tempo(d, .04f * (d->range / .16f) * x * x * x * dt);
+            if (y != 0) focused_volume(d, -y * .9f * dt);
         } else {
+            if (layout_single_deck()) {
+                float rx=st[2], ry=st[3];
+                if (fabsf(rx)>fabsf(ry)) {
+                    focused_tempo(d, .04f * (d->range / .16f) * rx * rx * rx * dt);
+                } else if (ry) focused_volume(d, -ry * .9f * dt);
+            }
             if (fabsf(x) >= fabsf(y)) { d->jog = x; }
             else { d->jog = 0; ftarget = -reach_scale(g_single_stick ? 1 : k * 2 + 1, y); }
+            if (!d->jog) d->jog = mapping_jog(k);
             if (ftarget == 0) ftarget = g_digital_fx[k] != 0 ? g_digital_fx[k] : g_midi_fx[k];
         }
         if (!stick_screen() && g_jog_pulse[k] && !SDL_TICKS_PASSED(now, g_jog_until[k]))
@@ -725,6 +985,9 @@ static void continuous(float dt) {
          * other still follows the stick */
         float tg[2] = { ftarget > 0 ? ftarget : 0, ftarget < 0 ? -ftarget : 0 };
         for (int i = 0; i < 2; i++) if (g_ui.fx_lock[k][i]) tg[i] = g_ui.fx_lock_val[k][i];
+        float jog=d->jog;
+        link_sticks(k,&jog,tg);
+        d->jog=jog;
         float a = dt * 18; if (a > 1) a = 1;
         for (int i = 0; i < 2; i++) {
             d->fx_amt[i] += (tg[i] - d->fx_amt[i]) * a;
@@ -739,8 +1002,18 @@ static void continuous(float dt) {
         editor_continuous(dt, st);
         for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
             HeldInput *p = &g_inputs[i];
-            if (p->used && (p->action == IA_SEEK_BACK || p->action == IA_SEEK_FWD) && now - p->at > 300)
-                editor_seek(editor_pos() + (p->action == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .25 : 6) * dt);
+            if (!p->used || p->ctx != IC_EDITOR) continue;
+            if ((p->action == IA_SEEK_BACK || p->action == IA_SEEK_FWD) && now - p->at > 300)
+                editor_seek_input(editor_pos() + (p->action == IA_SEEK_FWD ? 1 : -1) * (g_fine_scrub ? .25 : 6) * dt);
+            if (p->edit_hot && !p->hot_deleted && !remote_library_client() && now - p->at >= 650) {
+                int slot = p->edit_hot - 1;
+                if (g_ed.cues.mask & (1u << slot)) {
+                    editor_hotcue_delete(slot);
+                    for (size_t j = 0; j < sizeof g_inputs / sizeof *g_inputs; j++)
+                        if (g_inputs[j].used && g_inputs[j].ctx == IC_EDITOR && g_inputs[j].edit_hot == p->edit_hot)
+                            g_inputs[j].hot_deleted = 1;
+                }
+            }
         }
     }
     else if (g_ui.settings && g_ui.sub) {
@@ -749,7 +1022,7 @@ static void continuous(float dt) {
                 if (g_held[b] && now - g_down_at[b] > (g_access_repeat ? 600u : 350u) && now - g_repeat_at[b] > (g_access_repeat ? 220u : 90u)) {
                     g_repeat_at[b] = now;
                     if (g_ui.sub == 1) { ui_mapping_press(b); continue; }
-                    int n = g_ui.sub == 4 ? NGAINROWS : g_ui.sub == 5 ? NSTEMROWS : g_ui.sub == 6 ? NLAYOUTROWS + ACCESS_LAYOUT_ROWS : NAUDIO;
+                    int n = settings_sub_rows(g_ui.sub);
                     if (g_ui.sub == 3) { if (b <= B_DOWN) settings_press(b); continue; }
                     if (b <= B_DOWN) g_ui.sub_sel = (g_ui.sub_sel + (b == B_UP ? n - 1 : 1)) % n;
                     else if (g_ui.sub == 2 && (g_ui.sub_sel == 5 || g_ui.sub_sel == 6)) audio_row_change(g_ui.sub_sel, b == B_LEFT ? -1 : 1);
@@ -759,27 +1032,32 @@ static void continuous(float dt) {
         for (int b = B_UP; g_access_repeat != ACCESS_REPEAT_OFF && b <= B_RIGHT; b++)
             if (g_held[b] && now - g_down_at[b] > (g_access_repeat ? 600u : 350u) && now - g_repeat_at[b] > (g_access_repeat ? 240u : 120u)) {
                 g_repeat_at[b] = now;
-                if (b <= B_DOWN) g_ui.set_sel = (g_ui.set_sel + (b == B_UP ? ui_settings_rows() - 1 : 1)) % ui_settings_rows();
-                else if (g_ui.set_sel < NSETTINGS) settings_change(g_ui.set_sel, b == B_LEFT ? -1 : 1);
+                if (b <= B_DOWN) settings_move(b == B_UP ? -1 : 1);
+                else settings_display_change(b == B_LEFT ? -1 : 1, 0);
             }
     } else if (g_ui.browser) {
         for (int b = B_UP; g_access_repeat != ACCESS_REPEAT_OFF && b <= B_DOWN; b++)
-            if (g_held[b] && g_active_layer != LAYER_SELECT && now - g_down_at[b] > (g_access_repeat ? 550u : 300u) && now - g_repeat_at[b] > (g_access_repeat ? 180u : 55u)) {
+            if (g_held[b] && now - g_down_at[b] > (g_access_repeat ? 550u : 300u) && now - g_repeat_at[b] > (g_access_repeat ? 180u : 55u)) {
                 g_repeat_at[b] = now; g_ui.sel += b == B_UP ? -1 : 1;
             }
-        if (g_ui.sel < 0) g_ui.sel = 0;
-        if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
+        int bn = (remote_library_client()) ? link_remote_library_count() : g_lib.n;
+        if (g_ui.sel < 0 || !bn) g_ui.sel = 0;
+        else if (g_ui.sel >= bn) g_ui.sel = bn - 1;
     } else {
         for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
             HeldInput *p = &g_inputs[i];                /* crossfader buttons slide while held */
-            if (!p->used || now - p->at <= 180) continue;
+            if (!p->used || p->ctx != IC_DECK) continue;
+            if (g_ui.mixer_open && layout_single_deck() && !g_set.hide_mixer &&
+                (p->mix_button == B_UP || p->mix_button == B_DOWN) && now - p->at > 250) {
+                int i = g_ui.mix_sel;
+                mixer_set(i, mixer_value(i) + (p->mix_button == B_UP ? dt : -dt) * .75f);
+            }
+            if (now - p->at <= 180) continue;
             int a = p->action;
             if (a == ACT_XF_LEFT)  { g_eng.xfade -= 1.2f * dt; if (g_eng.xfade < 0) g_eng.xfade = 0; }
             if (a == ACT_XF_RIGHT) { g_eng.xfade += 1.2f * dt; if (g_eng.xfade > 1) g_eng.xfade = 1; }
         }
     }
-    g_ui.select_held = g_active_layer == LAYER_SELECT;
-    g_ui.start_held = g_active_layer == LAYER_START;
 }
 
 /* once analysis is known, park a freshly loaded deck on its auto cue */
@@ -856,7 +1134,7 @@ static void drop_path(const char *p) {
     g_ui.browser = 1;
     ui_toast("Music folder: %d tracks", g_lib.ntracks);
 }
-static void load_settings(void) { settings_load(g_data); }
+static void load_settings(void) { settings_load(g_data); map_single = !!layout_single_deck(); }
 
 /* ---- offline test mode ----------------------------------------------------
  * OD2_TEST=1 OD2_LOAD_A=file OD2_LOAD_B=file OD2_SECONDS=20
@@ -873,7 +1151,8 @@ static SDL_Renderer *g_shot_r; static SDL_Surface *g_shot_s;
 int g_sw = 720, g_sh = 720;
 void screen_pick(int w, int h) {
     if (w < 64 || h < 64) { w = 720; h = 720; }
-    double lh = h < 400 ? 480 : h < 600 ? 600 : h > 900 ? 720 : h, lw = w * lh / h;   /* 480x320 -> 720x480 (compact) */
+    /* Keep the shared layout bounded on desktop and handheld alike. */
+    double lh = h < 400 ? 480 : h < 600 ? 600 : (h > 900 ? 720 : h), lw = w * lh / h;   /* 480x320 -> 720x480 (compact) */
     if (lw < 640) { lh = lh * 640 / lw; lw = 640; }
     if (lw > 1920) { lh = lh * 1920 / lw; lw = 1920; }
     if (lh > 1200) lh = 1200;
@@ -882,6 +1161,15 @@ void screen_pick(int w, int h) {
 static int env_res(int *w, int *h) {
     const char *e = getenv("OD2_RES");
     return e && sscanf(e, "%dx%d", w, h) == 2;
+}
+
+static void desktop_resize(SDL_Window *win, SDL_Renderer *r, int w, int h) {
+    if (!g_desktop || w < 64 || h < 64) return;
+    screen_pick(w, h);
+    SDL_RenderSetLogicalSize(r, SCREEN_W, SCREEN_H);
+    ui_init(r);                         /* rebuild size-dependent wave caches */
+    od2_log("window resize: %dx%d -> logical %dx%d", w, h, SCREEN_W, SCREEN_H);
+    (void)win;
 }
 
 static void screenshot(const char *path) {
@@ -908,6 +1196,21 @@ static void run_cmd(const char *c) {
         else if (IS("cueup")) deck_cue_up(d);
         else if (IS("sync")) deck_sync_toggle(d);
         else if (IS("loop")) deck_loop_toggle(d);
+        else if (IS("hot")) deck_hot(d,(int)v);
+        else if (IS("mem")) deck_perform(d,ACT_MEM_SAVE,1);
+        else if (IS("prev")) deck_perform(d,ACT_MEM_PREV,1);
+        else if (IS("shift")) {
+            int steps=(int)fmax(-12,fmin(12,v));
+            deck_perform(d,ACT_SHIFT_RESET,1);
+            for (int i=0;i<abs(steps);i++) deck_perform(d,steps>0?ACT_SHIFT_UP:ACT_SHIFT_DOWN,1);
+        }
+        else if (IS("rev")) deck_perform(d,ACT_REV_TOGGLE,1);
+        else if (IS("sliprev")) deck_perform(d,ACT_SLIP_REV,v!=0);
+        else if (IS("slip")) deck_perform(d,ACT_SLIP,1);
+        else if (IS("roll")) deck_perform(d,ACT_ROLL,1);
+        else if (IS("rollup")) deck_perform(d,ACT_ROLL,0);
+        else if (IS("in")) deck_perform(d,ACT_LOOP_IN,1);
+        else if (IS("out")) deck_perform(d,ACT_LOOP_OUT,1);
         else if (IS("keylock")) deck_keylock_toggle(d);
         else if (IS("tempo")) deck_tempo_nudge(d, v - d->tempo);
         else if (IS("jog")) d->jog = (float)v;
@@ -926,6 +1229,16 @@ static void run_cmd(const char *c) {
         else if (IS("mute")) { int q = (int)v; if (q >= 0 && q < NSTEMS) d->stem_mute[q] = !d->stem_mute[q]; }
         else if (IS("stemvol")) { int q = (int)v; if (q >= 0 && q < NSTEMS) d->stem_vol[q] = (float)(v - q); }   /* "2.5" = stem 2 at 0.5 */
     } else if (IS("xfade")) g_eng.xfade = (float)v;
+    else if (IS("click")) { int x=(int)v/10000, y=(int)v%10000; player_click(x,y,1); player_click(x,y,0); }
+    else if (IS("tags") && g_eng.deck[0].track) {
+        const Track *t=g_eng.deck[0].track;
+        od2_log("Deck tags %s / %s / %s",t->title,t->artist,t->key);
+    }
+    else if (IS("bankstate")) {
+        Deck *a=g_eng.deck;
+        od2_log("mask=%u memory=%d bpm=%.2f grid=%.3f loop=%d slip=%d pos=%.3f",a->cues.mask,a->cues.count,
+            deck_bpm(a),a->track?a->track->first_beat:0,a->loop_on,!!a->slipping,deck_seconds(a));
+    }
     else if (IS("browser")) g_ui.browser = (int)v;
     else if (IS("select")) g_ui.select_held = (int)v;
     else if (IS("start")) g_ui.start_held = (int)v;
@@ -969,13 +1282,15 @@ static void run_cmd(const char *c) {
     else if (IS("gains")) od2_log("gains: A auto %+.2f total %+.2f (lufs %.2f loud %.2f ok %d) | B auto %+.2f total %+.2f (lufs %.2f loud %.2f ok %d)",
         g_eng.deck[0].ag_ui, g_eng.deck[0].gain_ui, g_eng.deck[0].track ? g_eng.deck[0].track->lufs : 0, g_eng.deck[0].track ? g_eng.deck[0].track->lufs_loud : 0, g_eng.deck[0].track ? atomic_load(&g_eng.deck[0].track->loud_ok) : 0,
         g_eng.deck[1].ag_ui, g_eng.deck[1].gain_ui, g_eng.deck[1].track ? g_eng.deck[1].track->lufs : 0, g_eng.deck[1].track ? g_eng.deck[1].track->lufs_loud : 0, g_eng.deck[1].track ? atomic_load(&g_eng.deck[1].track->loud_ok) : 0);
+    else if (IS("controlstate")) od2_log("controls: jog %.2f midi %.2f tempo %.3f level %.2f mixer %d",
+        g_eng.deck[0].jog,mapping_jog(0),g_eng.deck[0].tempo,g_eng.deck[0].volume,g_ui.mixer_open);
     else if (IS("vols")) od2_log("vols: A %.3f B %.3f xfade %.3f midi_fx %.2f %.2f", g_eng.deck[0].volume, g_eng.deck[1].volume, g_eng.xfade, g_midi_fx[0], g_midi_fx[1]);
     else if (IS("fxstate")) od2_log("fxstate: A up %.2f dn %.2f lock %d/%d | B up %.2f dn %.2f lock %d/%d",
         g_eng.deck[0].fx_amt[0], g_eng.deck[0].fx_amt[1], g_ui.fx_lock[0][0], g_ui.fx_lock[0][1],
         g_eng.deck[1].fx_amt[0], g_eng.deck[1].fx_amt[1], g_ui.fx_lock[1][0], g_ui.fx_lock[1][1]);
-    else if (IS("state")) od2_log("state: A play %d keylock %d hpf %d sync %d loop %d | B play %d keylock %d sync %d | xfade %.2f zoom %g quant %d | browser %d",
+    else if (IS("state")) od2_log("state: A play %d keylock %d hpf %d sync %d loop %d | B play %d keylock %d sync %d | xfade %.2f zoom %g quant %d | browser %d pfl %d",
                                   g_eng.deck[0].playing, g_eng.deck[0].keylock, g_eng.deck[0].hpf_lock, g_eng.deck[0].sync, g_eng.deck[0].loop_on,
-                                  g_eng.deck[1].playing, g_eng.deck[1].keylock, g_eng.deck[1].sync, g_eng.xfade, g_ui.zoom, g_eng.quantize, g_ui.browser);
+                                  g_eng.deck[1].playing, g_eng.deck[1].keylock, g_eng.deck[1].sync, g_eng.xfade, g_ui.zoom, g_eng.quantize, g_ui.browser, g_eng.pfl[0]);
     else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d tracks %d/%d quit %d",
                                       input_context(), g_active_layer, 'A' + g_stick_focus, g_fine_scrub ? "fine" : "coarse",
                                       g_eng.deck[0].jog, g_eng.deck[1].jog, g_eng.deck[0].tempo, g_eng.deck[1].tempo,
@@ -1012,7 +1327,23 @@ static void run_cmd(const char *c) {
                 (g_drawcount.px_fill + g_drawcount.px_blend + g_drawcount.px_copy + g_drawcount.px_geom) / scr, g_drawcount.px_fill / scr, g_drawcount.px_blend / scr, g_drawcount.px_copy / scr, g_drawcount.px_geom / scr);
 #endif
     }
+    else if (IS("resize") && eq && g_shot_r) {
+        /* Reuse the output surface for smaller logical windows. */
+        int w,h;
+        if (sscanf(eq+1,"%dx%d",&w,&h)==2 && w>=640 && h>=600 &&
+            w<=g_shot_s->w && h<=g_shot_s->h)
+            desktop_resize(NULL,g_shot_r,w,h);
+    }
     else if (IS("shot")) screenshot(eq + 1);
+    else if (IS("shotB")) {
+        static SDL_Renderer *r2;
+        static SDL_Surface *s2;
+        SDL_Renderer *r1=g_shot_r; SDL_Surface *s1=g_shot_s;
+        g_shot_r=r2; g_shot_s=s2; ui_screen(1);
+        screenshot(eq+1);
+        r2=g_shot_r; s2=g_shot_s;
+        g_shot_r=r1; g_shot_s=s1; ui_screen(0);
+    }
     else if (IS("editor")) { int ti = -1; for (int i = 0, c = 0; i < g_lib.n; i++) if (g_lib.e[i].kind == LIB_TRACK && c++ == (int)v) { ti = i; break; }
         if (ti >= 0) { editor_open(g_lib.e[ti].path, g_cache); for (int i = 0; i < 400 && atomic_load(&g_ed.t->decode_state) == 0; i++) SDL_Delay(20); editor_poll(); } }
     else if (IS("edclose")) editor_close();
@@ -1036,6 +1367,7 @@ static void run_cmd(const char *c) {
 /* per-folder data (BPM ranges, played marks); a 1.0 global BPM range becomes the music folder's */
 static void library_setup(void) {
     library_data_dir(g_data);
+    playlist_init(g_data);
     if (g_set.bpm_range && !folder_range(g_music, NULL, 0)) folder_range_set(g_music, g_set.bpm_range);
     g_set.bpm_range = 0;
 }
@@ -1058,6 +1390,7 @@ static void gain_persist(void) {
 static void played_update(float dt) {
     static const Track *seen[2]; static float aired[2]; static int marked[2];
     float pa, pb; xfade_gains(g_eng.xcurve, g_eng.xfade, &pa, &pb);
+    if (layout_single_deck()) { pa = 1; pb = 0; }
     for (int k = 0; k < 2; k++) {
         Deck *d = &g_eng.deck[k];
         if (d->track != seen[k]) { seen[k] = d->track; aired[k] = 0; marked[k] = 0; }
@@ -1074,6 +1407,12 @@ static int run_test(void) {
     { int w = 720, h = 720; env_res(&w, &h); screen_pick(w, h); }
     setup_paths(NULL);
     engine_open(envi("OD2_RATE", 44100), 512, 1);
+    if (envi("OD2_TEST_DESKTOP", 0)) {
+        int w = 1280, h = 800;
+        env_res(&w, &h);
+        g_desktop = g_ui.kb_hints = 1;
+        screen_pick(w, h);
+    }
     load_settings();
     if (getenv("OD2_SKIN")) ui_legacy_skin(envi("OD2_SKIN", 0), &g_set.skin, &g_set.palette);   /* 1.1 numbers */
     if (getenv("OD2_LOOK")) g_set.skin = envi("OD2_LOOK", 0);
@@ -1088,7 +1427,22 @@ static int run_test(void) {
     if (envi("OD2_WAIT_LIBRARY", 0)) while (!atomic_load(&g_lib.done)) SDL_Delay(50);
     const char *la = getenv("OD2_LOAD_A"), *lb = getenv("OD2_LOAD_B");
     if (la) { deck_load(&g_eng.deck[0], track_load(la, g_eng.rate, g_cache, 1)); g_pending_cue[0] = 1; }
-    if (lb) { deck_load(&g_eng.deck[1], track_load(lb, g_eng.rate, g_cache, 1)); g_pending_cue[1] = 1; }
+    if (lb && g_set.single==1) guide_select(lb,strrchr(lb,'/')?strrchr(lb,'/')+1:lb);
+    if (lb && g_set.single==2 && getenv("OD2_TEST_GUIDE")) {
+        AnalysisResult r={0};
+        if (!cache_load(g_cache,lb,&r) && r.wave_cols>0) {
+            peer_guide.valid=1; peer_guide.detected_key=r.key; peer_guide.bpm=r.bpm; peer_guide.phase=(16-r.first_beat)*r.bpm/60;
+            library_tags(lb,peer_guide.title,sizeof peer_guide.title,peer_guide.artist,sizeof peer_guide.artist,peer_guide.key,sizeof peer_guide.key);
+            cover_load(&peer_guide.cover,lb);
+            for (int k=0;k<GUIDE_BINS;k++) {
+                int j=(int)((k/50.+8)*WAVE_CPS);
+                for (int band=0;band<NBANDS && j<r.wave_cols;band++)
+                    if (r.wave[j*NBANDS+band]>peer_guide.wave[k]) peer_guide.wave[k]=r.wave[j*NBANDS+band];
+            }
+            free(r.wave);
+        }
+    }
+    if (lb && !layout_single_deck()) { deck_load(&g_eng.deck[1], track_load(lb, g_eng.rate, g_cache, 1)); g_pending_cue[1] = 1; }
     for (int i = 0; i < 2000; i++) {
         int busy = 0;
         for (int k = 0; k < 2; k++) if (g_eng.deck[k].track && atomic_load(&g_eng.deck[k].track->decode_state) == 0) busy = 1;
@@ -1125,8 +1479,9 @@ static int run_test(void) {
             run_cmd(cmds[ci++].c);
             input_context_change(before);
         }
-        editor_poll();
+        if (!remote_library_client()) editor_poll();
         mapping_midi_poll();
+        sync_layout_mapping();
         static int was_playing[2];
         engine_render(buf, 512);
         for (int k = 0; k < 2; k++) {              /* phase at the moment a deck starts */
@@ -1162,7 +1517,12 @@ static int run_test(void) {
         }
         for (int k = 0; k < 2; k++) { g_ui.vu[k] = fmaxf(g_eng.deck[k].vu, g_ui.vu[k] * 0.9f); g_eng.deck[k].vu = 0; }
     }
-    while (ci < nc) run_cmd(cmds[ci++].c);
+    g_test_ms = (Uint32)(t * 1000);
+    while (ci < nc) {
+        InputContext before = input_context();
+        run_cmd(cmds[ci++].c);
+        input_context_change(before);
+    }
     od2_log("test: %d playing blocks, %d silent (dropouts)", playing_blocks, silent_blocks);
     if (wav) {
         uint32_t data = frames_out * 4, riff = 36 + data, sr = g_eng.rate, br = sr * 4, fmtlen = 16;
@@ -1183,11 +1543,58 @@ static int run_test(void) {
         fclose(arr);
     }
     library_close();
+    guide_clear();
     engine_close();
     return 0;
 }
 
 /* ---- device -------------------------------------------------------------- */
+
+#ifdef __ANDROID__
+#include "../platform/android/screen.inc"
+#endif
+static SDL_Window *secondary;
+static SDL_Renderer *second_renderer;
+
+static void close_second(void) {
+    if (second_renderer) {
+        SDL_DestroyRenderer(second_renderer);
+        second_renderer=NULL;
+        ui_drop_second();
+    }
+#ifdef __ANDROID__
+    if (frame_b) { presentation_show(0); SDL_FreeSurface(frame_b); frame_b=NULL; }
+#endif
+    if (secondary) { SDL_DestroyWindow(secondary); secondary=NULL; }
+}
+
+static void update_second(int pw,int ph) {
+    if (!g_set.dual) { close_second(); return; }
+    if (second_renderer) return;
+#ifdef __ANDROID__
+    if (!presentation_show(1)) { g_set.dual=0; ui_toast("No secondary display detected"); return; }
+    frame_b=SDL_CreateRGBSurfaceWithFormat(0,SCREEN_W,SCREEN_H,32,SDL_PIXELFORMAT_RGBA32);
+    if (frame_b) second_renderer=SDL_CreateSoftwareRenderer(frame_b);
+#else
+    int displays=SDL_GetNumVideoDisplays();
+    if (!g_desktop && displays<2) {
+        g_set.dual=0; ui_toast("No secondary display detected"); return;
+    }
+    int pos=SDL_WINDOWPOS_CENTERED_DISPLAY(displays>1?1:0);
+    Uint32 flags=g_desktop ? SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI : SDL_WINDOW_FULLSCREEN_DESKTOP;
+    secondary=SDL_CreateWindow("decks4all - Screen B",pos,pos,pw,ph,flags);
+    if (secondary) second_renderer=SDL_CreateRenderer(secondary,-1,0);
+#endif
+    if (second_renderer) {
+        SDL_RenderSetLogicalSize(second_renderer,SCREEN_W,SCREEN_H);
+        ui_screen(1);
+        int ok=ui_init(second_renderer)==0;
+        ui_screen(0);
+        if (ok) { od2_log("Screen B initialized, layout %d",g_set.dual); return; }
+    }
+    od2_log("Screen B: %s",SDL_GetError());
+    close_second(); g_set.dual=0; ui_toast("Cannot open screen B");
+}
 
 int main(int argc, char **argv) {
     if (getenv("OD2_TEST")) return run_test();
@@ -1231,6 +1638,9 @@ int main(int argc, char **argv) {
     pad_config();
     int audio_ok = engine_open(envi("OD2_RATE", 44100), envi("OD2_BLOCK", 512), 0) == 0;
     if (!audio_ok) g_eng.rate = 44100;
+#ifdef __ANDROID__
+    g_set.single=1;
+#endif
     load_settings();
     mapping_load(g_data);
     stick_config();
@@ -1305,6 +1715,12 @@ int main(int argc, char **argv) {
             case SDL_WINDOWEVENT:
                 if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                     cancel_inputs(); triggers[0] = triggers[1] = 0; hat = 0;
+                } else if (e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED && g_desktop && e.window.windowID==SDL_GetWindowID(win)) {
+                    desktop_resize(win, r, e.window.data1, e.window.data2);
+                } else if (e.window.event==SDL_WINDOWEVENT_CLOSE) {
+                    if (secondary && e.window.windowID==SDL_GetWindowID(secondary)) {
+                        g_set.dual=0; close_second(); settings_save();
+                    } else if (e.window.windowID==SDL_GetWindowID(win)) g_quit=1;
                 }
                 break;
             case SDL_RENDER_TARGETS_RESET: case SDL_RENDER_DEVICE_RESET: ui_backdrop_lost(); break;
@@ -1397,9 +1813,12 @@ int main(int argc, char **argv) {
                     ui_toast("Gamepad disconnected");
                 }
                 break;
-            case SDL_DROPFILE:
-                if (e.drop.file) { if (g_desktop) drop_path(e.drop.file); SDL_free(e.drop.file); }
+            case SDL_DROPFILE: {
+                InputContext before = input_context();
+                if (e.drop.file) { drop_path(e.drop.file); SDL_free(e.drop.file); }
+                input_context_change(before);
                 break;
+            }
             case SDL_JOYHATMOTION: {
                 if (!g_joy || e.jhat.which != SDL_JoystickInstanceID(g_joy)) break;
                 g_ui.kb_hints = 0;
@@ -1412,6 +1831,63 @@ int main(int argc, char **argv) {
                 hat = v;
                 break;
             }
+            case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP:
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    InputContext before = input_context();
+                    int second=e.button.windowID==0xf0de || (secondary && e.button.windowID==SDL_GetWindowID(secondary));
+                    ui_screen(second);
+                    int x=e.button.x,y=e.button.y,down=e.type==SDL_MOUSEBUTTONDOWN;
+                    if (!second && g_ui.settings && down) {
+                        int sub=g_ui.sub;
+                        if (y<54) settings_press(B_B);
+                        else if (y>SCREEN_H-48) settings_press(x<SCREEN_W/2?B_UP:B_DOWN);
+                        else if (!sub) {
+                            int i=ui_settings_row_at(y);
+                            if (i>=0) { g_ui.set_sel=i; settings_press(x<SCREEN_W/4?B_LEFT:B_A); }
+                        } else if (sub>=5 && sub<=8) {
+                            int i = ui_settings_sub_row_at(y);
+                            if (i>=0) { g_ui.sub_sel=i; settings_press(x<SCREEN_W/2?B_LEFT:B_A); }
+                        } else settings_press(x<SCREEN_W/2?B_LEFT:B_A);
+                    } else if (down && ui_editor_hotcue_row_visible() && y >= SCREEN_H - 58) {
+                        /* Desktop mouse/touch equivalent of the editor's
+                         * START-held hotcue row. Android delivers touches as
+                         * mouse events through platform/android/screen.inc. */
+                        int slot = x * 9 / SCREEN_W;
+                        if (slot >= 8) editor_press(B_L3, LAYER_START);
+                        else if (slot >= 0) {
+                            if (remote_library_client()) link_remote_command(LINK_CMD_GRID_HOT_SET, (float)slot);
+                            else editor_hotcue(slot);
+                        }
+                    } else if (((!second && g_ui.browser) || (second && g_set.dual==2)) && !g_ed.open && down) {
+                        int i = ui_browser_row_at(y);
+                        if (y<52) browser_press(x>SCREEN_W/2?B_R2:B_START, LAYER_PLAIN);
+                        else if (y>=SCREEN_H-46) browser_press(x<SCREEN_W/2?B_L1:B_R1, LAYER_PLAIN);
+                        else if (i >= 0) {
+                            g_ui.sel = i;
+                            if (remote_library_client()) {
+                                int deck = x >= SCREEN_W * 3 / 4;
+                                if (g_set.wifi_topology >= 2) deck = assigned_deck_b();
+                                link_remote_library_request(i, deck);
+                            } else {
+                                load_to(x >= SCREEN_W * 3 / 4);
+                            }
+                        }
+                    } else player_click(x,y,down);
+                    ui_screen(0);
+                    input_context_change(before);
+                    g_last_input = now_seconds();
+                }
+                break;
+            case SDL_MOUSEMOTION:
+                if (e.motion.windowID == SDL_GetWindowID(win) && g_ui.settings && !g_ui.sub)
+                    ui_settings_hover(e.motion.y);
+                break;
+            case SDL_MOUSEWHEEL:
+                if (g_ui.settings && e.wheel.y && !ui_mapping_capturing()) {
+                    settings_press(e.wheel.y > 0 ? B_UP : B_DOWN);
+                    g_last_input = now_seconds();
+                }
+                break;
             case SDL_KEYDOWN:
             case SDL_KEYUP: {
                 if (e.key.repeat) break;
@@ -1428,7 +1904,12 @@ int main(int argc, char **argv) {
         double now = now_seconds();
         float dt = (float)(now - last); last = now;
         if (dt > 0.1f) dt = 0.1f;
+        InputContext before_frame = input_context();
         continuous(dt);
+        link_tick(now);
+        service_remote_library_request();
+        input_context_change(before_frame);
+        sync_layout_mapping();
         played_update(dt);
         gain_persist();
         browser_resort_when_analysed();
@@ -1436,9 +1917,19 @@ int main(int argc, char **argv) {
         if (mapping_midi_poll() > 0) g_last_input = now_seconds();
         input_context_change(before_midi);
         apply_pending_cues();
-        editor_poll();
+        if (!remote_library_client()) editor_poll();
         const char *m = deck_message(); if (m) ui_toast("%s", m);
 
+        update_second(pw,ph);
+        if (second_renderer) {
+            ui_screen(1);
+            ui_draw(second_renderer);
+            SDL_RenderPresent(second_renderer);
+#ifdef __ANDROID__
+            presentation_draw();
+#endif
+            ui_screen(0);
+        }
         ui_draw(r);
         double drawn = now_seconds();
         work_acc += drawn - now; work_n++;
@@ -1457,7 +1948,7 @@ int main(int argc, char **argv) {
          * ~15 fps and sleep in the event queue, which wakes at once on input.
          * Keeps the handheld cool, so it never throttles when it matters. */
         {
-            int busy = g_eng.ed_playing || now - g_last_input < 2.0 || SDL_GetTicks() < g_ui.toast_until + 300;
+            int busy = link_active() || g_eng.ed_playing || now - g_last_input < 2.0 || SDL_GetTicks() < g_ui.toast_until + 300;
             for (int k = 0; k < 2 && !busy; k++) {
                 Deck *d = &g_eng.deck[k];
                 if (d->playing || d->cue_preview || g_ui.vu[k] > 0.002f || d->fx_amt[0] > 0.002f || d->fx_amt[1] > 0.002f) busy = 1;
@@ -1484,24 +1975,26 @@ int main(int argc, char **argv) {
         if (vsync) {
             if (g_set.fps < refresh - 2) {
                 double wake = t + period - 0.6 / refresh;
-                double w = wake - now_seconds();
-                if (w > 0.001) SDL_Delay((Uint32)(w * 1000));
+                pace_until(wake);
             }
         } else {
             next_frame += period;
             if (next_frame < t - period) next_frame = t;
-            double w = next_frame - t;
-            if (w > 0.001) SDL_Delay((Uint32)(w * 1000));
+            pace_until(next_frame);
         }
     }
+    dvs_quit();
+    link_stop();
     od2_log("quit");
     if (g_ui.sub == 1) mapping_save();
     editor_close();
     library_close();
+    guide_clear();
     engine_close();
     if (g_joy) SDL_JoystickClose(g_joy);
     if (g_gc) SDL_GameControllerClose(g_gc);
     plat_midi_close();
+    close_second();
     SDL_DestroyRenderer(r); SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;

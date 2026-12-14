@@ -145,4 +145,24 @@ midi cc 1 7 B_VOL
     check(log, r"context 0 layer 0 focus B .*tracks 1/1", r"context 0 layer 1 focus B",
           r"layer 0 focus B .*volume 1\.000/0\.950", r"context 2 .*quit 1")
 
+    extra = root / "extra-settings"
+    extra.mkdir()
+    (extra / "mapping.conf").write_text(
+        "bind link plain Y UI_plain_B\nkey dvs plain 106 UI_plain_B\n")
+    log = run(extra, music, ",".join([
+        "0:settings=1", "0:sub=7", "0.05:inputstate",
+        tap(.1, "Y"), "0.15:inputstate",
+        ".2:sub=8", ".25:inputstate", key(.3, "J"), ".35:inputstate",
+    ]))
+    check(log, r"context 10", r"context 2", r"context 11", r"context 2")
+
+    banks = root / "mapping-banks"
+    banks.mkdir()
+    log = run(banks, music, ",".join([
+        "0:settings=1", "0:sub=1",
+        tap(.1, "UP"), tap(.15, "UP"), tap(.2, "A"), tap(.3, "B"), ".4:inputstate",
+    ]))
+    check(log, r"mapping: saved", r"loaded .*[/]mapping\.conf", r"context 2")
+    assert "single_controls 2" in (banks / "mapping-single.conf").read_text()
+
 print("Offline controller and keyboard workflows passed")

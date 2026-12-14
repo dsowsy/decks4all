@@ -16,12 +16,61 @@
 #include "access_ui.h"
 #include "input.h"
 #include "../third_party/stb_truetype.h"
+#include "../third_party/stb_image.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 UiState g_ui;
+static SDL_Texture *g_splash_tex;
+static SDL_Renderer *g_splash_renderer;
+static int g_splash_w, g_splash_h;
+
+static unsigned char *splash_file(const char *path, int *size) {
+    SDL_RWops *rw = SDL_RWFromFile(path, "rb"); if (!rw) return NULL;
+    Sint64 n = SDL_RWsize(rw);
+    if (n <= 0 || n > 32 * 1024 * 1024) { SDL_RWclose(rw); return NULL; }
+    unsigned char *p = malloc((size_t)n);
+    if (!p || SDL_RWread(rw, p, 1, (size_t)n) != (size_t)n) { free(p); p = NULL; }
+    SDL_RWclose(rw); if (p) *size = (int)n; return p;
+}
+
+static void splash_load(SDL_Renderer *r) {
+    if (g_splash_renderer == r && g_splash_tex) return;
+    if (g_splash_tex) SDL_DestroyTexture(g_splash_tex);
+    g_splash_tex = NULL; g_splash_renderer = r; g_splash_w = g_splash_h = 0;
+    char base_asset[1024]; const char *base = SDL_GetBasePath();
+    if (base) { snprintf(base_asset, sizeof base_asset, "%s../Resources/decks4all-splash.png", base); SDL_free((void *)base); }
+    else base_asset[0] = 0;
+    const char *paths[] = { "assets/decks4all-splash.png", "decks4all-splash.png", base_asset, NULL };
+    unsigned char *pix = NULL; int w = 0, h = 0, n = 0;
+    for (int i = 0; paths[i] && !pix; i++) {
+        int bytes = 0; unsigned char *file = splash_file(paths[i], &bytes);
+        if (file) { pix = stbi_load_from_memory(file, bytes, &w, &h, &n, 4); free(file); }
+    }
+    if (!pix) return;
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(pix, w, h, 32, w * 4, SDL_PIXELFORMAT_RGBA32);
+    if (s) {
+        g_splash_tex = SDL_CreateTextureFromSurface(r, s);
+        SDL_FreeSurface(s);
+    }
+    stbi_image_free(pix);
+    if (g_splash_tex) { g_splash_w = w; g_splash_h = h; SDL_SetTextureBlendMode(g_splash_tex, SDL_BLENDMODE_BLEND); }
+}
+
+static int draw_splash(void) {
+    if (!g_ui.splash_until || SDL_GetTicks() >= g_ui.splash_until) return 0;
+    SDL_SetRenderDrawColor(g_splash_renderer, 0, 0, 0, 255); SDL_RenderClear(g_splash_renderer);
+    if (g_splash_tex && g_splash_w > 0 && g_splash_h > 0) {
+        float scale = fminf((float)SCREEN_W / g_splash_w, (float)SCREEN_H / g_splash_h);
+        int w = (int)(g_splash_w * scale), h = (int)(g_splash_h * scale);
+        SDL_Rect d = { (SCREEN_W - w) / 2, (SCREEN_H - h) / 2, w, h };
+        SDL_RenderCopy(g_splash_renderer, g_splash_tex, NULL, &d);
+    }
+    return 1;
+}
 
 extern const unsigned char font_semibold[], font_bold[];
 extern const size_t font_semibold_len, font_bold_len;
@@ -227,6 +276,11 @@ static double g_disp[2];               /* smoothed display position, seconds */
 static inline Uint32 argb(Col c) { return 0xFF000000u | (Uint32)c.r << 16 | (Uint32)c.g << 8 | c.b; }
 
 static SDL_Renderer *R;
+static int screen_index;
+void ui_screen(int screen) { screen_index=screen; }
+static int mixer_visible(void) {
+    return g_set.dual ? !(g_set.placement & (1<<screen_index)) : !g_set.hide_mixer;
+}
 static void col(Col c) { SDL_SetRenderDrawColor(R, c.r, c.g, c.b, c.a); }
 static void cola(Col c, Uint8 a) { SDL_SetRenderDrawColor(R, c.r, c.g, c.b, a); }
 static void fill(int x, int y, int w, int h) { SDL_Rect r = { x, y, w, h }; SDL_RenderFillRect(R, &r); }
@@ -911,9 +965,20 @@ static void backdrop_paint(void) {
     default:                  scene_pills(); break;
     }
 }
-static SDL_Texture *g_bd_tex;            /* the painted background, SCREEN_W x SCREEN_H */
-static SDL_Renderer *g_bd_r;
-static int g_bd_key = -1, g_bd_w, g_bd_h, g_bd_fail;
+static struct {
+    SDL_Texture *texture;
+    SDL_Renderer *renderer;
+    int key,w,h,failed;
+} backgrounds[2];
+#define g_bd_tex backgrounds[screen_index].texture
+#define g_bd_r backgrounds[screen_index].renderer
+#define g_bd_key backgrounds[screen_index].key
+#define g_bd_w backgrounds[screen_index].w
+#define g_bd_h backgrounds[screen_index].h
+#define g_bd_fail backgrounds[screen_index].failed
+            /* the painted background, SCREEN_W x SCREEN_H */
+
+
 void ui_backdrop_lost(void) { g_bd_key = -1; }   /* SDL_RENDER_TARGETS_RESET: paint it again */
 
 static int g_halo;                       /* text gets a halo this frame (see text()) */
@@ -963,20 +1028,33 @@ typedef struct {
 } FontSize;
 
 static FontSize    g_fs[NFONTS][NSIZES];
-static SDL_Texture *g_atlas;
+static SDL_Texture *atlases[2];
+#define g_atlas atlases[screen_index]
 
 /* layout sizes that follow the screen (set in ui_init) */
 #define RING_MAX 4096           /* wide layouts: 2 x width + 3 columns at +100 % */
-static int g_ring = 2048, g_wave_h = 150, g_edwave_h = 270, g_dw = 228;
+static int g_ring = 2048, wave_heights[2], editor_wave_heights[2], g_dw = 228;
 /* Compact layout for short screens (480x320 and alike, drawn at 720x480):
  * slimmer deck headers and mixer, no hint lines on the deck screen (hold
  * SELECT to see them), no drift check in the grid editor. */
 static int g_compact, g_hints_on = 1;
-static int g_hint_reserve = 46;
 static int hint_height(void) { return g_access_readable ? 84 : 44; }
+static int editor_visible(void) {
+    return g_ed.open && (screen_index ? g_set.dual == 2 : !g_ui.settings && g_set.dual != 2);
+}
+int ui_editor_hotcue_row_visible(void) {
+    return editor_visible() && (g_ui.start_held || g_active_layer == LAYER_START || g_desktop);
+}
+static int editor_wave_height(void) {
+    int footer = hint_height();
+    if (ui_editor_hotcue_row_visible() && footer < 58) footer = 58;
+    return g_compact ? SCREEN_H - 112 - footer - 46 : 270 + SCREEN_H - 720 - (footer - 44);
+}
 #define HDR_H   (g_compact ? 56 : 74)
 #define MIX_H   (g_compact ? 92 : 116)
 #define RING      g_ring
+#define g_wave_h wave_heights[screen_index]
+#define g_edwave_h editor_wave_heights[screen_index]
 #define WAVE_H    g_wave_h       /* deck waveforms: (height - 420) / 2, 150 at 720 */
 #define ED_WAVE_H g_edwave_h     /* grid editor: 270 + (height - 720) */
 #define OVMAX 1904               /* overview strips are width - 16 (704 at 720) */
@@ -991,17 +1069,20 @@ static void textures_reset(void);
 
 int ui_init(SDL_Renderer *r) {
     R = r;
+    splash_load(r);
+    if (!getenv("OD2_TEST") && !g_ui.splash_until) g_ui.splash_until = SDL_GetTicks() + 3000;
     g_ring = SCREEN_W * 2 + 3 <= 2048 ? 2048 : RING_MAX;
     g_compact = SCREEN_H < 560;
     /* fixed rows: 2 headers, 2 overviews, phase row, mixer, hint bar */
     g_hints_on = g_set.lay_hints;
-    g_hint_reserve = hint_height() + 2;
-    g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? g_hint_reserve : 0)) / 2;   /* 150 at 720 */
-    g_edwave_h = g_compact ? SCREEN_H - 112 - hint_height() - 46 : 270 + (SCREEN_H - 720) - (hint_height() - 44);
+    g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? hint_height() + 2 : 0)) / 2;
+    g_edwave_h = editor_wave_height();
     g_dw = (SCREEN_W - 36) / 3;
     if (g_ui.zoom <= 0) g_ui.zoom = 6.f;
     if (g_skin < 0) ui_apply_look();
     textures_reset();
+    /* Font sizes are independent of the window dimensions. */
+    if (g_atlas) return 0;
     unsigned char *bmp = calloc(ATLAS * ATLAS, 1);
     stbtt_pack_context pc;
     if (!stbtt_PackBegin(&pc, bmp, ATLAS, ATLAS, 0, 1, NULL)) return -1;
@@ -1163,10 +1244,10 @@ static void nav_select(int x, int y, int w, int h) {
     if (g_access_readable) { col(WHITE_); frame(x, y, w, h); }
     else selbar(x, y, w, h);
 }
-static void access_status(int x, int y, int focus, int scrub) {
+static void access_status(int x, int y, int focus_deck, int scrub) {
     char b[112] = "";
     size_t n = 0;
-    if (g_single_stick && focus) n = (size_t)snprintf(b, sizeof b, "STICK: DECK %c", g_stick_focus ? 'B' : 'A');
+    if (g_single_stick && focus_deck >= 0) n = (size_t)snprintf(b, sizeof b, "STICK: DECK %c", 'A' + focus_deck);
     if (g_single_stick && scrub) n = (size_t)snprintf(b, sizeof b, "SCRUB: %s", g_fine_scrub ? "FINE" : "COARSE");
     if (g_access_layer_mode != ACCESS_LAYER_HOLD)
         snprintf(b + n, sizeof b - n, "%s%s: %s", n ? "   |   " : "",
@@ -1194,31 +1275,6 @@ static void fmt_time(char *b, size_t n, double s, int sign) {
 }
 
 /* ---- waveform helpers --------------------------------------------------- */
-
-typedef struct {
-    Track *t; int cols; int len_key;
-    uint8_t ov[OVMAX][NBANDS];
-    int ov_w;
-} Overview;
-static Overview g_ov[3];
-
-static void overview_update(int k, Track *t, double len) {
-    Overview *o = &g_ov[k];
-    int cols = t ? atomic_load_explicit(&t->wave_cols, memory_order_acquire) : 0;
-    int key = (int)(len * 4);
-    if (o->t == t && o->cols == cols && o->len_key == key) return;
-    o->t = t; o->cols = cols; o->len_key = key; o->ov_w = OVW;
-    memset(o->ov, 0, sizeof o->ov);
-    if (!t || cols == 0 || len <= 0) return;
-    double cps = WAVE_CPS, per = len * cps / o->ov_w;
-    for (int x = 0; x < o->ov_w; x++) {
-        int c0 = (int)(x * per), c1 = (int)((x + 1) * per);
-        if (c1 <= c0) c1 = c0 + 1;
-        for (int c = c0; c < c1 && c < cols; c++)
-            for (int b = 0; b < NBANDS; b++)
-                if (t->wave[c * NBANDS + b] > o->ov[x][b]) o->ov[x][b] = t->wave[c * NBANDS + b];
-    }
-}
 
 static const float BANDG[NBANDS] = { 1.0f, 0.8f, 0.55f };
 static int band_h(uint8_t v, float gain, int half) {
@@ -1269,30 +1325,52 @@ static void lane_column(Uint32 *p, int pitch, int h, const uint8_t lv[NSTEMS], i
 typedef struct {
     SDL_Texture *tex;
     Uint32  *px;                 /* h rows x RING columns */
-    int      h;
+    int      h, stride;
     int64_t tag[RING_MAX];
     int     comp[RING_MAX];      /* wave columns available when computed */
     uint8_t dirty[RING_MAX];
     const Track *t; float zoom; int gen;
     int lanes;                   /* -1 the 3-band waveform, else stem lanes (bits: muted stems) */
 } WaveRing;
-static WaveRing g_wr[3];         /* deck A, deck B, grid editor */
+static WaveRing rings[2][3];
+#define g_wr rings[screen_index]         /* deck A, deck B, grid editor */
 
 typedef struct {
     SDL_Texture *tex;
     Uint32 px[32 * OVMAX];
     const Track *t; int cols, key, gen; Uint32 at;
 } OvTex;
-static OvTex g_ovt[3];
+static OvTex strips[2][3];
+typedef struct { SDL_Texture *texture; CoverArt last; } CoverTexture;
+static CoverTexture covers[2][2];
+#define g_ovt strips[screen_index]
+
+/* SDL destroys renderer-owned textures when the second window closes. */
+static void clear_second_drift(void);
+void ui_drop_second(void) {
+    clear_second_drift();
+    for (int k=0;k<3;k++) free(rings[1][k].px);
+    memset(rings[1],0,sizeof rings[1]);
+    memset(strips[1],0,sizeof strips[1]);
+    memset(covers[1],0,sizeof covers[1]);
+    memset(&backgrounds[1],0,sizeof backgrounds[1]);
+    atlases[1]=NULL;
+    ui_screen(0);
+}
 
 static void textures_reset(void) {
     for (int k = 0; k < 3; k++) {
         WaveRing *w = &g_wr[k];
         if (w->tex) SDL_DestroyTexture(w->tex);
         if (g_ovt[k].tex) SDL_DestroyTexture(g_ovt[k].tex);
+        if (k == 1 && layout_single_deck()) {
+            free(w->px); memset(w,0,sizeof *w); g_ovt[k].tex = NULL;
+            continue;
+        }
         int nh = k == 2 ? ED_WAVE_H : WAVE_H;
-        if (!w->px || nh != w->h) { free(w->px); w->px = calloc((size_t)nh * RING, sizeof(Uint32)); }
-        w->h = nh;
+        if (!w->px || nh != w->h || w->stride != RING) { free(w->px); w->px = calloc((size_t)nh * RING, sizeof(Uint32)); }
+        w->h = nh; w->stride = RING;
+        memset(w->dirty,0,sizeof w->dirty);
         w->tex = SDL_CreateTexture(R, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, RING, w->h);
         g_ovt[k].tex = SDL_CreateTexture(R, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, OVW, 32);
         if (w->tex) { SDL_SetTextureBlendMode(w->tex, SDL_BLENDMODE_NONE); SDL_SetTextureScaleMode(w->tex, SDL_ScaleModeLinear); }
@@ -1495,6 +1573,7 @@ static void draw_header(const Deck *d, int y0) {
 
 /* Whole-track overview strip (704 x 32 at x 8), cached in a texture.
  * Returns the track length it is scaled to, 0 if nothing to show. */
+static void draw_cue_regions(const CueBank *, double, int);
 static double overview_strip(int slot, const Track *t, double len, int y0) {
     const int x0 = 8, h = 32, half = h / 2, cy = y0 + half;
     col(BG); fill(0, y0, SCREEN_W, h);
@@ -1513,15 +1592,47 @@ static double overview_strip(int slot, const Track *t, double len, int y0) {
     Uint32 now = SDL_GetTicks();
     int changed = ot->t != t || ot->gen != g_skin_gen || ot->cols != cols || ot->key != key;
     if (changed && (ot->t != t || ot->gen != g_skin_gen || now - ot->at > 200)) {
-        overview_update(slot, (Track *)t, len);
-        Overview *o = &g_ov[slot];
-        for (int x = 0; x < OVW; x++) wave_column(ot->px + x, OVW, h, half, half - 1, o->ov[x], t->wave_gain);
+        /* Bin directly into the current renderer's texture. Reusing peaks
+         * computed at the old width shifts every transient after a resize. */
+        double per = len * WAVE_CPS / OVW;
+        for (int x=0; x<OVW; x++) {
+            int first=(int)(x*per), end=(int)((x+1)*per);
+            if (end<=first) end=first+1;
+            uint8_t peak[NBANDS]={0};
+            for (int c=first; c<end && c<cols; c++)
+                for (int b=0; b<NBANDS; b++)
+                    if (t->wave[c*NBANDS+b]>peak[b]) peak[b]=t->wave[c*NBANDS+b];
+            wave_column(ot->px+x,OVW,h,half,half-1,peak,t->wave_gain);
+        }
         if (ot->tex) SDL_UpdateTexture(ot->tex, NULL, ot->px, OVW * 4);
         ot->t = t; ot->gen = g_skin_gen; ot->cols = cols; ot->key = key; ot->at = now;
     }
     SDL_Rect dst = { x0, y0, OVW, h };
     if (ot->tex) SDL_RenderCopy(R, ot->tex, NULL, &dst);
+    /* Hotcue regions are drawn over the cached waveform so their theme colors
+     * remain visible without rebuilding the expensive overview texture. */
+    if (slot < 2) draw_cue_regions(remote_library_client()?&remote_decks[assigned_deck_b()].cues:&g_eng.deck[slot].cues, len, y0);
     return len;
+}
+
+static Col hotcue_color(int slot) {
+    const Col c[] = { DECKC[0], DECKC[1], LOOPC, BARC, GOOD, MTC, HPFC, W_HIGH };
+    return c[slot & 7];
+}
+
+static void draw_cue_regions(const CueBank *c, double len, int y0) {
+    if (!c || len <= 0) return;
+    double p[8]; int n = 0;
+    for (int i = 0; i < 8; i++) if (c->mask & (1u << i) && c->hot[i] >= 0 && c->hot[i] < len) p[n++] = c->hot[i];
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (p[j] < p[i]) { double q = p[i]; p[i] = p[j]; p[j] = q; }
+    for (int i = 0; i < 8; i++) if (c->mask & (1u << i) && c->hot[i] >= 0 && c->hot[i] < len) {
+        double end = len;
+        for (int j = 0; j < n; j++) if (p[j] > c->hot[i]) { end = p[j]; break; }
+        int x0 = 8 + (int)(c->hot[i] / len * OVW), x1 = 8 + (int)(end / len * OVW);
+        Col hc = hotcue_color(i); hc.a = 72;
+        if (x1 > x0) { col(hc); fill(x0, y0 + 2, x1 - x0, 22); }
+        col(hotcue_color(i)); fill(x0 - 1, y0, 3, 28);
+    }
 }
 
 static void draw_overview(const Deck *d, int y0) {
@@ -1529,20 +1640,19 @@ static void draw_overview(const Deck *d, int y0) {
     const Track *t = d->track;
     double len = overview_strip(d->id, t, deck_length(d), y0);
     if (len <= 0) return;
-    Overview *o = &g_ov[d->id]; o->ov_w = OVW;
     double pos = g_disp[d->id];
-    int play_x = (int)(pos / len * o->ov_w);
+    int play_x = (int)fmin(OVW-1, fmax(0,pos / len * OVW));
     /* played part dimmed */
     cola(BG, 150); fill(x0, y0, play_x, h);
     /* minute ticks */
     cola(FAINT, 200);
-    for (int m = 1; m * 60 < len; m++) { int x = x0 + (int)(m * 60 / len * o->ov_w); vline(x, y0 + h - 4, y0 + h - 1); }
+    for (int m = 1; m * 60 < len; m++) { int x = x0 + (int)(m * 60 / len * OVW); vline(x, y0 + h - 4, y0 + h - 1); }
     /* loop, cue, playhead */
     if (d->loop_on) {
-        int a = x0 + (int)(d->loop_start / t->rate / len * o->ov_w), b = x0 + (int)(d->loop_end / t->rate / len * o->ov_w);
+        int a = x0 + (int)(d->loop_start / t->rate / len * OVW), b = x0 + (int)(d->loop_end / t->rate / len * OVW);
         cola(LOOPC, 90); fill(a, y0, b - a + 1, h);
     }
-    int cx = x0 + (int)(d->cue / t->rate / len * o->ov_w);
+    int cx = x0 + (int)(d->cue / t->rate / len * OVW);
     tri(cx - 4, y0, cx + 4, y0, cx, y0 + 6, CUEC);
     col(TEXT); fill(x0 + play_x - 1, y0, 2, h);
 }
@@ -1551,10 +1661,12 @@ static void draw_wave(const Deck *d, int y0, int h) {
     const int cx = SCREEN_W / 2, cy = y0 + h / 2;
     const Track *t = d->track;
     if (!t) { col(BG); fill(0, y0, SCREEN_W, h); col(LINE); SDL_RenderDrawLine(R, 0, cy, SCREEN_W, cy); }
-    Col dc = DECKC[d->id];
-    char L[2] = { (char)('A' + d->id), 0 };
+    int display_id = layout_single_multiplayer() ? assigned_deck_b() : d->id;
+    Col dc = DECKC[display_id];
+    char L[2] = { (char)('A' + display_id), 0 };
     if (!t) { text(F_BOLD, 20, 8, y0 + 4, FAINT, L); return; }
 
+    if (fabsf(lum(dc)-lum(BG))<.24f) dc=mixc(dc,lum(BG)<.5f?WHITE_:BLACK_,.6f);
     double pos = g_disp[d->id];
     double speed = deck_view_speed(d);
     double spp = g_ui.zoom / SCREEN_W * speed;         /* source seconds per screen pixel */
@@ -1582,7 +1694,11 @@ static void draw_wave(const Deck *d, int y0, int h) {
                 SDL_FRect m1 = { x - 1, (float)y0, 2, 7 }, m2 = { x - 1, (float)(y0 + h - 7), 2, 7 };
                 SDL_RenderFillRectF(R, &m1); SDL_RenderFillRectF(R, &m2);
                 cola(BARC, 110); SDL_FRect l = { x - 0.5f, (float)(y0 + 7), 1, (float)(h - 14) }; SDL_RenderFillRectF(R, &l);
-            } else { cola(TEXT, 70); SDL_FRect l = { x - 0.5f, (float)y0, 1, (float)h }; SDL_RenderFillRectF(R, &l); }
+            } else {
+                /* Keep individual beat lines opaque: the handheld GLES
+                 * renderer loses the low-alpha line against bright peaks. */
+                col(LINE); SDL_FRect l = { x - 0.5f, (float)y0, 1, (float)h }; SDL_RenderFillRectF(R, &l);
+            }
         }
     }
     /* loop region */
@@ -1599,7 +1715,7 @@ static void draw_wave(const Deck *d, int y0, int h) {
         tri(qx - 6, y0, qx + 6, y0, qx, y0 + 9, CUEC);
     }
     /* playhead */
-    col(TEXT); fill(cx - 1, y0, 2, h);
+    col(lum(BG)<.5f?WHITE_:BLACK_); fill(cx - 1, y0, 2, h);
     tri(cx - 7, y0, cx + 7, y0, cx, y0 + 8, dc);
     tri(cx - 7, y0 + h, cx + 7, y0 + h, cx, y0 + h - 8, dc);
     /* deck letter */
@@ -1623,7 +1739,8 @@ static void draw_phase(int y0) {
     surface(0, y0, SCREEN_W, h);
     for (int k = 0; k < 2; k++) {
         const Deck *d = &g_eng.deck[k];
-        int x0 = k == 0 ? 10 : SCREEN_W - 10 - 4 * 40;
+        int side = k ^ assigned_deck_b();
+        int x0 = side == 0 ? 10 : SCREEN_W - 10 - 4 * 40;
         int lit = -1;
         if (deck_has_grid(d)) {
             double ph = deck_beat_phase(d);
@@ -1634,6 +1751,23 @@ static void draw_phase(int y0) {
             if (i == lit && !d->playing) c.a = 140;
             col(c); fill(x0 + i * 40, y0 + 7, 36, 12);
         }
+    }
+    if (layout_single_deck()) {
+        const Deck *local=&g_eng.deck[0];
+        char status[64];
+        if (link_connected() && g_eng.peer_bpm>0) {
+            double beat=g_eng.peer_phase;
+            if (g_eng.peer_playing) beat+=(now_seconds()-g_eng.peer_time)*g_eng.peer_bpm/60;
+            double err=beat-deck_beat_phase(local);
+            err-=floor(err+.5);
+            if (link_external()) snprintf(status,sizeof status,"LINK   %.2f BPM    %+.0f ms",g_eng.peer_bpm,err*60000/g_eng.peer_bpm);
+            else snprintf(status,sizeof status,"MASTER %c   %.2f BPM   %+.0f ms",
+                          'A'+(link_master()?g_set.role:!g_set.role),
+                          link_master()?deck_bpm(local):g_eng.peer_bpm,err*60000/g_eng.peer_bpm);
+        } else if (layout_single_multiplayer() && peer_guide.valid) snprintf(status,sizeof status,"WAVEFORM PREVIEW");
+        else snprintf(status,sizeof status,"%s",link_connected()?"CONNECTED":link_active()?"SEARCHING":layout_single_multiplayer()?"OFFLINE":"BEAT");
+        text_c(F_BOLD,15,SCREEN_W/2,y0+4,link_connected()?GOOD:DIM,status);
+        return;
     }
     /* phase offset of B against A */
     const Deck *a = &g_eng.deck[0], *b = &g_eng.deck[1];
@@ -2045,8 +2179,10 @@ static void deck_hints(int layer, char *l1, char *l2, size_t n) {
     char g[600] = "";
     if (!g_ui.kb_hints) {
         const char *s = deck_layer_label(LAYER_SELECT);
-        if (layer) snprintf(g, sizeof g, "%s L/R tempo  U/D volume", g_single_stick ? "stick" : "sticks");
-        else snprintf(g, sizeof g, "%s L/R jog  U/D FX  (+%s: backspin / FX lock)", g_single_stick ? "stick" : "sticks", s);
+        const char *sticks = g_single_stick ? "stick" : "sticks";
+        if (layout_single_deck() && !g_single_stick) snprintf(g, sizeof g, "L: jog / FX (+%s lock)   R: tempo / level", s);
+        else if (layer) snprintf(g, sizeof g, "%s L/R tempo  U/D volume", sticks);
+        else snprintf(g, sizeof g, "%s L/R jog  U/D FX  (+%s: backspin / FX lock)", sticks, s);
     }
     for (size_t i = 0; i < sizeof HINT_GLOB / sizeof HINT_GLOB[0]; i++) {
         int b1 = btn_for(layer, HINT_GLOB[i].a1), b2 = HINT_GLOB[i].a2 ? btn_for(layer, HINT_GLOB[i].a2) : -1;
@@ -2075,13 +2211,10 @@ static void deck_hints(int layer, char *l1, char *l2, size_t n) {
     if (k[0]) { char t[640]; snprintf(t, sizeof t, "%s%s", k, l1); snprintf(l1, n, "%s", t); }
 }
 
-static int hint_context(void) {
-    if (g_ui.settings) {
-        static const int sub[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT };
-        if (g_ui.sub >= 0 && g_ui.sub < (int)(sizeof sub / sizeof sub[0])) return sub[g_ui.sub];
-        return IC_SETTINGS;
-    }
-    return g_ed.open ? IC_EDITOR : g_ui.browser ? IC_BROWSE : IC_DECK;
+static int settings_hint_context(void) {
+    static const int sub[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT, IC_LINK, IC_DVS };
+    if (g_ui.sub >= 0 && g_ui.sub < (int)(sizeof sub / sizeof sub[0])) return sub[g_ui.sub];
+    return IC_SETTINGS;
 }
 
 static void hint_background(int y0) {
@@ -2115,14 +2248,15 @@ static void hint_wrap(const char *line, char out[2][640]) {
     }
 }
 
-static void draw_hints(int y0) {
+static void draw_pane_hints(int y0, int context) {
     hint_background(y0);
     /* The two lines only change with the screen, the SELECT layer, the input
      * device or the mapping: build and measure them only then. */
-    int context = hint_context(), layer = g_ui.select_held ? LAYER_SELECT : g_ui.start_held ? LAYER_START : g_active_layer;
+    int layer = g_ui.select_held ? LAYER_SELECT : g_ui.start_held ? LAYER_START : g_active_layer;
     uint32_t key = 2166136261u;
     uint32_t parts[] = { (uint32_t)context, (uint32_t)layer, (uint32_t)g_ui.kb_hints, (uint32_t)SCREEN_W,
-                         input_revision(), (uint32_t)g_single_stick, (uint32_t)g_access_layer_mode };
+                         input_revision(), (uint32_t)g_single_stick, (uint32_t)g_access_layer_mode,
+                         (uint32_t)g_set.single, (uint32_t)remote_library_client() };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) { key ^= parts[i]; key *= 16777619u; }
     static uint32_t ckey; static int cfs, cvalid; static float cw[2]; static char l1[640], l2[640];
     static char large[2][2][640];
@@ -2151,7 +2285,8 @@ static void draw_hints(int y0) {
     } else if (context == IC_CREDITS) {
         t1 = "@UP / @DOWN scroll";
         t2 = "@B back    @QUIT quit";
-    } else if (context == IC_AUDIO || context == IC_GAIN || context == IC_STEMS || context == IC_LAYOUT) {
+    } else if (context == IC_AUDIO || context == IC_GAIN || context == IC_STEMS || context == IC_LAYOUT ||
+               context == IC_LINK || context == IC_DVS) {
         t1 = "@UP / @DOWN choose    @LEFT / @RIGHT change (applies at once)";
         t2 = "@B back (saves)    @QUIT quit";
     } else if (context == IC_SETTINGS) {
@@ -2160,10 +2295,20 @@ static void draw_hints(int y0) {
            : "@UP / @DOWN choose    @LEFT / @RIGHT change (applies live)";
         t2 = "@B or @R2 back to BROWSE (saves)    @QUIT quit";
     } else if (context == IC_BROWSE) {
-        t1 = "@CHOOSE[ / L-STICK] select    @LEFT / @RIGHT folder up / open    @L1 / @R1 page    @Y / @B load A / B";
-        t2 = g_access_layer_mode == ACCESS_LAYER_HOLD
+        if (remote_library_client()) {
+            t1 = "@CHOOSE select    @LEFT / @RIGHT folder up / open    @L1 / @R1 page";
+            t2 = "@Y / @B load    @X / @A play    @L2 GRID EDITOR    @R2 SETTINGS    @START close";
+        } else if (layout_single_deck()) {
+            t1 = g_set.single == 1
+               ? "@CHOOSE select    @Y load    @B reference    @L1 / @R1 page"
+               : "@CHOOSE select    @LEFT / @RIGHT folders    @L1 / @R1 page    @Y / @B load";
+            t2 = "@X / @A play    @L2 GRID EDITOR    @R2 SETTINGS    @START close";
+        } else {
+            t1 = "@CHOOSE[ / L-STICK] select    @LEFT / @RIGHT folder up / open    @L1 / @R1 page    @Y / @B load A / B";
+            t2 = g_access_layer_mode == ACCESS_LAYER_HOLD
            ? "@X / @A play A / B    @L2 GRID EDITOR    @R2 SETTINGS    @SEL+@SORTUP/@SORTDOWN sort    @START close"
            : "@X / @A play A / B    @L2 GRID EDITOR    @R2 SETTINGS    @SEL layer for @SORTUP/@SORTDOWN sort    @START close";
+        }
     } else {
         deck_hints(layer, l1, l2, sizeof l1);
         t1 = t2 = NULL;
@@ -2191,7 +2336,7 @@ static void draw_hints(int y0) {
         return;
     }
     int fs = cfs;
-    Col c = g_ui.select_held || (g_ui.start_held && context == IC_DECK) ? LOOPC : DIM;
+    Col c = layer == LAYER_SELECT || (layer == LAYER_START && context == IC_DECK) ? LOOPC : DIM;
     for (int k = 0; k < 2; k++) {
         const char *l = k ? l2 : l1; float y = y0 + (k ? 23 : 4);
         float w = cw[k];
@@ -2200,13 +2345,59 @@ static void draw_hints(int y0) {
     }
 }
 
+static void draw_hints(int y0) { draw_pane_hints(y0, settings_hint_context()); }
+
 /* ---- browser ----------------------------------------------------------- */
 
+enum { BROWSER_TOP = 54 };
+static int browser_row_height(void) { return g_access_readable ? 56 : 50; }
+
+int ui_browser_row_at(int y) {
+    int bottom = SCREEN_H - hint_height();
+    if (screen_index && g_set.dual == 2 && mixer_visible()) bottom -= MIX_H;
+    const int row_h = browser_row_height();
+    if (y < BROWSER_TOP || y >= BROWSER_TOP + ((bottom - BROWSER_TOP) / row_h) * row_h) return -1;
+    const int row = g_ui.scroll + (y - BROWSER_TOP) / row_h;
+    const int n = remote_library_client() ? link_remote_library_count() : g_lib.n;
+    return row >= 0 && row < n ? row : -1;
+}
+
+static void draw_remote_browser(void) {
+    int n = link_remote_library_count(), bottom = SCREEN_H - hint_height();
+    if (!n) {
+        text_c(F_SEMI, nav_size(18), SCREEN_W / 2, SCREEN_H / 2 - 20, nav_fg(TEXT),
+               !link_connected() ? "CONNECT TO HOST" : link_remote_total() == 0 ? "EMPTY FOLDER" : "RECEIVING HOST LIBRARY");
+        draw_pane_hints(bottom, IC_BROWSE);
+        return;
+    }
+    const int top = BROWSER_TOP, row_h = browser_row_height();
+    int rows = (bottom - top) / row_h;
+    if (rows < 1) rows = 1;
+    if (g_ui.sel < 0) g_ui.sel = 0;
+    if (g_ui.sel >= n) g_ui.sel = n - 1;
+    if (g_ui.sel < g_ui.scroll) g_ui.scroll = g_ui.sel;
+    if (g_ui.sel >= g_ui.scroll + rows) g_ui.scroll = g_ui.sel - rows + 1;
+    for (int r = 0; r < rows; r++) {
+        int i = g_ui.scroll + r, y = top + r * row_h;
+        if (i >= n) break;
+        const RemoteLibEntry *e = link_remote_library_entry(i);
+        if (i == g_ui.sel) { nav_select(0, y, SCREEN_W - 8, row_h - 2); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 2); }
+        else { col(PANEL); fill(0, y + row_h - 2, SCREEN_W - 8, 1); }
+        text_fit(F_SEMI, nav_size(20), 24, y + 4, SCREEN_W - 48, nav_fg(TEXT), e->title[0] ? e->title : e->rel);
+        text_fit(F_SEMI, nav_size(15), 24, y + 28, SCREEN_W - 48, nav_fg(DIM), e->artist);
+    }
+    draw_pane_hints(bottom, IC_BROWSE);
+}
+
 static void draw_browser(void) {
+    int remote_library = remote_library_client();
+    const char *title = remote_library ? "HOST LIBRARY" : "BROWSE";
+    const int bottom = SCREEN_H - hint_height();
     nav_backdrop();
     nav_head(50);
-    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), "BROWSE");
-    access_status(14 + (int)text_w(F_BOLD, nav_size(24), "BROWSE") + 16, 5, 0, 0);
+    text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), title);
+    access_status(14 + (int)text_w(F_BOLD, nav_size(24), title) + 16, 5, -1, 0);
+    if (remote_library) { draw_remote_browser(); return; }
     char b[256];
     int pending = 0;
     for (int i = 0; i < g_lib.n; i++) if (g_lib.e[i].kind == LIB_TRACK && (g_lib.e[i].state == 0 || g_lib.e[i].state == 2)) pending++;
@@ -2214,7 +2405,11 @@ static void draw_browser(void) {
     if (g_lib.ndirs) snprintf(nd, sizeof nd, "%d folder%s \xC2\xB7 ", g_lib.ndirs, g_lib.ndirs == 1 ? "" : "s");
     if (pending && !atomic_load(&g_lib.done)) snprintf(b, sizeof b, "%s%d tracks \xC2\xB7 analysing %d", nd, g_lib.ntracks, pending);
     else snprintf(b, sizeof b, "%s%d tracks", nd, g_lib.ntracks);
+#ifdef __ANDROID__
+    text_r(F_BOLD, nav_size(17), SCREEN_W - 14, 8, nav_fg(TEXT), "SETTINGS");
+#else
     text_r(F_SEMI, nav_size(17), SCREEN_W - 14, 8, nav_fg(DIM), b);
+#endif
     snprintf(b, sizeof b, "SORT  %s", SORT_NAMES[g_set.sort]);
     float sw = text_w(F_BOLD, nav_size(13), b);
     text_r(F_BOLD, nav_size(13), SCREEN_W - 14, 30, nav_fg(g_set.sort ? DIM : FAINT), b);
@@ -2226,10 +2421,12 @@ static void draw_browser(void) {
         snprintf(b, sizeof b, "Copy MP3, FLAC or WAV files into %s", g_lib.root[0] ? g_lib.root : "a folder");
         if (g_access_readable) text_fit(F_SEMI, nav_size(15), 14, SCREEN_H / 2 - 46, SCREEN_W - 28, WHITE_, b);
         else text_c(F_SEMI, 15, SCREEN_W / 2, SCREEN_H / 2 - 46, DIM, b);
-        draw_hints(SCREEN_H - hint_height());
+        draw_pane_hints(bottom, IC_BROWSE);
         return;
     }
-    const int row_h = g_access_readable ? 56 : 50, top = 54, rows = (SCREEN_H - hint_height() - top) / row_h;
+    const int row_h = browser_row_height(), top = BROWSER_TOP;
+    int rows = (bottom - top) / row_h;
+    if (rows < 1) rows = 1;
     if (g_ui.sel < 0) g_ui.sel = 0;
     if (g_ui.sel >= g_lib.n) g_ui.sel = g_lib.n - 1;
     if (g_ui.sel < g_ui.scroll) g_ui.scroll = g_ui.sel;
@@ -2291,12 +2488,12 @@ static void draw_browser(void) {
     }
     /* scrollbar */
     if (g_lib.n > rows) {
-        int th = SCREEN_H - hint_height() - top, bh = th * rows / g_lib.n; if (bh < 20) bh = 20;
+        int th = bottom - top, bh = th * rows / g_lib.n; if (bh < 20) bh = 20;
         int by = top + (th - bh) * g_ui.scroll / (g_lib.n - rows);
         col(LINE); fill(SCREEN_W - 6, top, 4, th);
         col(DIM); fill(SCREEN_W - 6, by, 4, bh);
     }
-    draw_hints(SCREEN_H - hint_height());
+    draw_pane_hints(bottom, IC_BROWSE);
 }
 
 /* ---- grid editor ------------------------------------------------------- */
@@ -2308,7 +2505,10 @@ static void draw_browser(void) {
 #define DH 120
 #define DSPAN 1.5                 /* seconds across a window */
 typedef struct { SDL_Texture *tex; Uint32 px[DWMAX * DH]; const Track *t; int gen, cols; double c; } DriftTex;
-static DriftTex g_dt[3];
+static DriftTex drift_textures[2][3];
+#define g_dt drift_textures[screen_index]
+static void clear_second_drift(void) { memset(drift_textures[1],0,sizeof drift_textures[1]); }
+static void draw_editor_hotcue_row(int y, int h);
 
 /* Window centres: near 20 / 50 / 80 % of the track, moved (within 20 s) to
  * the stretch with the strongest kick attacks, so a breakdown never fills a
@@ -2383,13 +2583,20 @@ static void drift_window(int i, const Track *t, double len, int x0, int y0) {
 }
 
 static void draw_editor(void) {
+    if(remote_library_client()) {
+        static unsigned seen;
+        if(seen!=remote_revision[2]) {
+            g_wr[2].t=NULL; g_ovt[2].t=NULL; g_dc.t=NULL;
+            seen=remote_revision[2];
+        }
+    }
     Track *t = g_ed.t;
     char b[256], tm[24], tl[24];
     nav_backdrop();
     nav_head(62);
     text(F_BOLD, nav_size(24), 14, 4, nav_fg(TEXT), "GRID EDITOR");
-    access_status(14 + (int)text_w(F_BOLD, nav_size(24), "GRID EDITOR") + 16, 5, 0, 1);
-    if (!t) { draw_hints(SCREEN_H - hint_height()); return; }
+    access_status(14 + (int)text_w(F_BOLD, nav_size(24), "GRID EDITOR") + 16, 5, -1, 1);
+    if (!t) { draw_pane_hints(SCREEN_H - hint_height(), IC_EDITOR); return; }
     if (t->artist[0]) snprintf(b, sizeof b, "%s - %s", t->artist, t->title); else snprintf(b, sizeof b, "%s", t->title);
     text_fit(F_SEMI, nav_size(17), 14, 36, SCREEN_W - 250, nav_fg(DIM), b);
     int an = atomic_load(&t->analysed);
@@ -2462,19 +2669,23 @@ static void draw_editor(void) {
     if (!g_eng.ed_playing) text(F_BOLD, 15, 8, wy + wh - 20, DIM, "PAUSED");
 
     /* whole track */
-    const int dy = SCREEN_H - 720;                 /* below the waveform, rows follow its height */
     const int oy = wy + wh + 10;                   /* 392 at 720 */
     double l2 = overview_strip(2, t, len, oy);
     if (len > 2) drift_centres(t, len);
     if (l2 > 0) {
+        draw_cue_regions(&g_ed.cues, l2, oy);
         int px = 8 + (int)(pos / l2 * OVW);
         cola(BG, 150); fill(8, oy, px - 8, 32);
         for (int i = 0; i < 3; i++) { int x = 8 + (int)(g_dc.c[i] / l2 * OVW); col(LOOPC); fill(x - 1, oy + 24, 3, 8); }
         col(TEXT); fill(px - 1, oy, 2, 32);
     }
-    if (g_compact) { draw_hints(SCREEN_H - hint_height()); return; }   /* no room for the drift check */
+    if (g_compact) {                              /* no room for the drift check */
+        if (ui_editor_hotcue_row_visible()) draw_editor_hotcue_row(SCREEN_H - 58, 56);
+        else draw_pane_hints(SCREEN_H - hint_height(), IC_EDITOR);
+        return;
+    }
 
-    const int drift_y = dy - (hint_height() - 44);
+    const int drift_y = ED_WAVE_H - 270;           /* below the waveform, rows follow its height */
     text_fit(F_SEMI, nav_size(13), 8, 432 + drift_y, SCREEN_W - 16, nav_fg(FAINT),
              "DRIFT CHECK -- early, middle and late in the track: the lines should sit on the kicks in all three");
     if (len > 2) for (int i = 0; i < 3; i++) drift_window(i, t, len, 8 + i * (DW + 10), 472 + drift_y);
@@ -2485,10 +2696,11 @@ static void draw_editor(void) {
                             : "Playhead on a kick + @Y   \xC2\xB7   on a bar start + @A   \xC2\xB7   @UP / @DOWN until all three line up";
     hint_expand(tip, b, sizeof b, IC_EDITOR, LAYER_PLAIN);
     if (g_access_readable) text_fit(F_SEMI, nav_size(15), 8, 612 + drift_y, SCREEN_W - 16, WHITE_, b);
-    else text_c(F_SEMI, 15, SCREEN_W / 2, 612 + dy, DIM, b);
+    else text_c(F_SEMI, 15, SCREEN_W / 2, 612 + drift_y, DIM, b);
     snprintf(b, sizeof b, "Saved by itself for this track only. Other tracks are not touched.");
     text_c(F_SEMI, nav_size(13), SCREEN_W / 2, 640 + drift_y, nav_fg(FAINT), b);
-    draw_hints(SCREEN_H - hint_height());
+    if (ui_editor_hotcue_row_visible()) draw_editor_hotcue_row(SCREEN_H - 58, 56);
+    else draw_pane_hints(SCREEN_H - hint_height(), IC_EDITOR);
 }
 
 /* little plot of a crossfader curve: deck A and deck B gain across the travel */
@@ -2533,8 +2745,9 @@ static const char *const MAP_CONTEXT[IC_COUNT] = {
     [IC_DECK] = "Decks", [IC_BROWSE] = "Browse", [IC_SETTINGS] = "Settings",
     [IC_MAPPING] = "Mapping", [IC_AUDIO] = "Audio routing", [IC_CREDITS] = "Credits",
     [IC_GAIN] = "Gain & loudness", [IC_STEMS] = "Stems", [IC_LAYOUT] = "Layout",
-    [IC_EDITOR] = "Grid Editor",
+    [IC_EDITOR] = "Grid Editor", [IC_LINK] = "Sync over WiFi", [IC_DVS] = "DVS Decoder",
 };
+enum { MAP_BANK_ROW, MAP_RESTORE_ROW, MAP_FIRST_ACTION_ROW };
 static const char *const MAP_DEVICE[] = { "Gamepad", "Keyboard", "MIDI" };
 static const char *const MAP_LAYER[] = { "Plain", "SELECT", "START" };
 static struct {
@@ -2551,7 +2764,7 @@ static int map_actions[IA_COUNT], map_context_cached = -1, map_n;
 static int map_row_count(InputContext ctx) {
     if (map_context_cached != (int)ctx) {
         map_context_cached = ctx;
-        map_n = 1;                                 /* Restore all defaults */
+        map_n = MAP_FIRST_ACTION_ROW;
         for (int i = 0, a; (a = input_action_at(ctx, i)); i++) map_actions[map_n++] = a;
         /* Continuous actions are not button targets, but must remain learnable. */
         if (ctx == IC_DECK)
@@ -2561,7 +2774,7 @@ static int map_row_count(InputContext ctx) {
 }
 
 static int map_row_action(InputContext ctx, int row) {
-    return row > 0 && row < map_row_count(ctx) ? map_actions[row] : 0;
+    return row >= MAP_FIRST_ACTION_ROW && row < map_row_count(ctx) ? map_actions[row] : 0;
 }
 
 static const char *map_action_name(InputContext ctx, int a) {
@@ -2582,7 +2795,7 @@ void ui_mapping_cancel_capture(void) {
 void ui_mapping_open(void) {
     ui_mapping_cancel_capture();
     memset(&g_map_ui, 0, sizeof g_map_ui);
-    g_ui.sub_sel = 1;
+    g_ui.sub_sel = MAP_FIRST_ACTION_ROW;
     g_ui.sub_scroll = 0;
 }
 
@@ -2724,8 +2937,15 @@ void ui_mapping_press(int b) {
     case B_R1: g_ui.sub_sel = g_ui.sub_sel + 8 >= n ? n - 1 : g_ui.sub_sel + 8; break;
     case B_LEFT: case B_RIGHT:
         g_map_ui.ctx = (g_map_ui.ctx + IC_COUNT + (b == B_LEFT ? -1 : 1)) % IC_COUNT;
-        g_ui.sub_sel = 1; g_ui.sub_scroll = 0; break;
+        g_ui.sub_sel = MAP_FIRST_ACTION_ROW; g_ui.sub_scroll = 0; break;
     case B_A: case B_X: case B_Y:
+        if (g_ui.sub_sel == MAP_BANK_ROW) {
+            if (b == B_A) {
+                input_mapping_profile(!map_single);
+                ui_toast("Editing %s deck mapping", map_single ? "single" : "double");
+            }
+            break;
+        }
         g_map_ui.action = map_row_action(g_map_ui.ctx, g_ui.sub_sel);
         g_map_ui.message[0] = 0;
         if (!g_map_ui.action) {
@@ -2764,7 +2984,7 @@ static void map_panel(int hint_y) {
                       : g_map_ui.stage == MAP_CAPTURE ? "Capture input" : "Review edit";
     text(F_BOLD, 28, x + 18, y + 10, fg, title);
     if (g_map_ui.op == MAP_RESTORE) {
-        text(F_SEMI, fs, x + 18, y + 62, fg, "Restore all default mappings?");
+        text(F_SEMI, fs, x + 18, y + 62, fg, map_single ? "Restore single-deck defaults?" : "Restore double-deck defaults?");
         text_fit(F_SEMI, fs, x + 18, y + 96, w - 36, fg, "This replaces custom gamepad, keyboard and MIDI bindings.");
     } else {
         snprintf(b, sizeof b, "%s: %s", MAP_CONTEXT[g_map_ui.ctx], map_action_name(g_map_ui.ctx, g_map_ui.action));
@@ -2840,9 +3060,8 @@ static void draw_mapping(void) {
     char b[256], label[64];
     const int big = g_access_readable, fs = big ? 22 : 18;
     const Col fg = big ? WHITE_ : TEXT, muted = big ? WHITE_ : DIM;
-    backdrop();
-    if (big) { col(BLACK_); fill(0, 0, SCREEN_W, SCREEN_H); g_halo = 0; }
-    else surface(0, 0, SCREEN_W, 83);
+    nav_backdrop();
+    nav_head(83);
     text(F_BOLD, 25, 14, 6, fg, "CONTROL MAPPING");
     const char *md = mapping_midi_device();
     snprintf(b, sizeof b, "MIDI: %s", md ? md : "not connected");
@@ -2866,7 +3085,14 @@ static void draw_mapping(void) {
             col(fg); fill(0, y, 4, row_h - 2);
         } else { col(LINE); fill(0, y + row_h - 2, SCREEN_W - 8, 1); }
         int ty = y + (row_h - fs - 4) / 2;
-        if (!a) { text(F_BOLD, fs, 14, ty, fg, "Restore all default mappings"); continue; }
+        if (i == MAP_RESTORE_ROW) { text(F_BOLD, fs, 14, ty, fg, "Restore this bank's defaults"); continue; }
+        if (i == MAP_BANK_ROW) {
+            const char *confirm = action_label(IC_MAPPING, IA_UI(LAYER_PLAIN, B_A), B_A);
+            snprintf(b, sizeof b, "%s deck   \xC2\xB7   %s to switch", map_single ? "Single" : "Double", confirm);
+            text(F_BOLD, fs, 14, ty, fg, "Mapping bank");
+            text_fit(F_SEMI, fs, px, ty, SCREEN_W - px - 14, muted, b);
+            continue;
+        }
         text_fit(F_SEMI, fs, 14, ty, px - 26, sel ? fg : muted, map_action_name(g_map_ui.ctx, a));
         map_binding_text(g_map_ui.ctx, a, MAP_PAD, 0, label, sizeof label);
         text_fit(F_SEMI, fs, px, ty, kx - px - 8, fg, label);
@@ -2877,7 +3103,8 @@ static void draw_mapping(void) {
     }
     scrollbar(top, rows, row_h, n, g_ui.sub_scroll);
     snprintf(b, sizeof b, "%d / %d   \xC2\xB7   %s", g_ui.sub_sel + 1, n,
-             map_safe_mode() ? "Safe bindings: changes are temporary" : "Saved to data/mapping.conf");
+             map_safe_mode() ? "Safe bindings: changes are temporary" :
+             map_single ? "Saved to data/mapping-single.conf" : "Saved to data/mapping.conf");
     text_c(F_SEMI, big ? 18 : 15, SCREEN_W / 2, bottom + 2, muted, b);
     draw_hints(hint_y);
     if (ui_mapping_capturing()) {
@@ -2989,15 +3216,41 @@ static void draw_audio(void) {
 }
 
 /* ---- Stems and Layout pages: rows, then an info panel ----------------------------- */
+int settings_row_height(int n) {
+    (void)n;
+    return SCREEN_H < 560 ? 40 : 50;
+}
+
+static int rows_page_rows(int n, int ninfo) {
+    const int top = 56, bottom = SCREEN_H - hint_height();
+    int rows = (bottom - top - 8 - (ninfo ? 20 + 22 * ninfo : 0)) / settings_row_height(n);
+    if (rows < 1) rows = 1;
+    return rows < n ? rows : n;
+}
+
+int ui_settings_sub_row_at(int y) {
+    int n, info;
+    switch (g_ui.sub) {
+    case 5: n = NSTEMROWS; info = 5; break;
+    case 6: n = NLAYOUTROWS + ACCESS_LAYOUT_ROWS; info = 3; break;
+    case 7: n = LINK_ROWS; info = 3; break;
+    case 8: n = DVS_ROWS; info = 3; break;
+    default: return -1;
+    }
+    const int top = 56, row_h = settings_row_height(n);
+    if (y < top || y >= top + rows_page_rows(n, info) * row_h) return -1;
+    int row = g_ui.sub_scroll + (y - top) / row_h;
+    return row >= 0 && row < n ? row : -1;
+}
+
 static void draw_rows_page(const char *title, int n, const char *(*name)(int), void (*value)(int, char *, size_t),
                            const char *const *info, int ninfo) {
     char b[300];
     nav_backdrop();
     nav_head(50);
     text(F_BOLD, nav_size(24), 14, 10, nav_fg(TEXT), title);
-    const int top = 56, row_h = SCREEN_H < 560 ? 40 : 50, bottom = SCREEN_H - hint_height();
-    int rows = (bottom - top - 8) / row_h;
-    if (rows > n) rows = n;
+    const int top = 56, row_h = settings_row_height(n), bottom = SCREEN_H - hint_height();
+    const int rows = rows_page_rows(n, ninfo);
     list_window(g_ui.sub_sel, n, rows, &g_ui.sub_scroll);
     for (int r = 0; r < rows; r++) {
         int i = r + g_ui.sub_scroll, y = top + r * row_h, sel = i == g_ui.sub_sel;
@@ -3005,16 +3258,32 @@ static void draw_rows_page(const char *title, int n, const char *(*name)(int), v
         else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W, 1); }
         int ty = y + (row_h - 3 - 24) / 2;
         value(i, b, sizeof b);
+        int swatches = name == layout_row_name && (i == 9 || i == 10);
         float vx = SCREEN_W - 50, w = text_w(F_BOLD, nav_size(17), b);
-        if (g_access_readable) text_fit(F_SEMI, nav_size(20), 22, ty, vx - w - 54, WHITE_, name(i));
-        else text(F_SEMI, 20, 22, ty, sel ? TEXT : DIM, name(i));
+        float label_end = vx - w - 32;
+        if (swatches && label_end >= 400) label_end = 286;
+        else swatches = 0;
+        text_fit(F_SEMI, nav_size(20), 22, ty, label_end - 22, nav_fg(sel ? TEXT : DIM), name(i));
         text(F_BOLD, nav_size(17), vx - w, ty + 2, nav_fg(sel ? DECKC[0] : TEXT), b);
         if (sel) { text(F_BOLD, nav_size(20), vx - w - 22, ty, nav_fg(DIM), "<"); text(F_BOLD, nav_size(20), vx + 14, ty, nav_fg(DIM), ">"); }
+        if (swatches) {
+            /* Keep the theme preview swatches with the controls in Layout,
+             * matching the former look screen without exposing a second set
+             * of theme rows in the main settings list. */
+            int sy = y + (row_h - 18) / 2;
+            if (i == 9) {
+                Col sw[4] = { DECKC[0], DECKC[1], BG, PANEL };
+                for (int k = 0; k < 4; k++) { int sx = 300 + k * 22; col(sw[k]); fill(sx, sy, 18, 18); col(LINE); frame(sx, sy, 18, 18); }
+            } else {
+                Col sw[3] = { W_LOW, W_MID, W_HIGH };
+                for (int k = 0; k < 3; k++) { int sx = 300 + k * 22; col(BG); fill(sx, sy, 18, 18); col(sw[k]); fill(sx + 3, sy + 3, 12, 12); col(LINE); frame(sx, sy, 18, 18); }
+            }
+        }
     }
     scrollbar(top, rows, row_h, n, g_ui.sub_scroll);
     int y = top + rows * row_h + 8;
-    if (!g_access_readable) surface(8, y, SCREEN_W - 16, bottom - y - 8);
-    for (int i = 0; i < ninfo && y + 8 + i * 22 + 18 < bottom - 8; i++)
+    if (!g_access_readable && bottom - y > 8) surface(8, y, SCREEN_W - 16, bottom - y - 8);
+    for (int i = 0; i < ninfo && y + 8 + i * 22 + 18 <= bottom; i++)
         text_fit(F_SEMI, nav_size(15), 20, y + 8 + i * 22, SCREEN_W - 40, nav_fg(i == 0 ? TEXT : DIM), info[i]);
     draw_hints(bottom);
 }
@@ -3034,12 +3303,18 @@ static void draw_stems_page(void) {
     draw_rows_page("STEMS", NSTEMROWS, stem_row_name, stem_row_value, info, 5);
 }
 static void draw_layout_page(void) {
-    const char *info[] = {
+    const char *access_info[] = {
         "One-shot: press the layer key, then an action. Press the layer key again to cancel.",
         "Latched: press the layer key again to return to the plain layer.",
         "Hiding the deck hints gives waveforms their room; focus and layer indicators stay visible.",
     };
-    draw_rows_page("LAYOUT & ACCESSIBILITY", NLAYOUTROWS + ACCESS_LAYOUT_ROWS, layout_row_name, layout_row_value, info, 3);
+    const char *layout_info[] = {
+        "Single deck unloads deck B. Stop B before switching. Mixer controls stay mapped when hidden.",
+        "Hiding the hint lines gives the waveforms their room.",
+        "On a deck with stems, the stem faders take the EQ's place (the EQ still works if mapped).",
+    };
+    draw_rows_page("LAYOUT & ACCESSIBILITY", NLAYOUTROWS + ACCESS_LAYOUT_ROWS, layout_row_name, layout_row_value,
+                   g_ui.sub_sel >= NLAYOUTROWS ? access_info : layout_info, 3);
 }
 
 /* ---- credits (Settings > Credits) ----------------------------------------------
@@ -3057,12 +3332,18 @@ static const char *const CREDITS[] = {
     "LSDL2 -- Simple DirectMedia Layer",
     "DSam Lantinga and the SDL contributors  \xC2\xB7  zlib licence",
     "DWindow, graphics, audio output, gamepads, keyboard",
+    "Lxwax 1.9 timecode decoder",
+    "DMark Hills / GPL version 3",
+    "Lyxml",
+    "DYoran Heling / MIT",
     "Ldr_mp3, dr_flac, dr_wav  (dr_libs)",
     "DDavid Reid  \xC2\xB7  public domain (Unlicense) or MIT-0",
     "DMP3, FLAC, WAV and AIFF decoding",
     "Lstb_truetype",
     "DSean Barrett  \xC2\xB7  public domain or MIT",
     "DFont rendering",
+    "Lstb_image / album covers",
+    "DSean Barrett and contributors / public domain or MIT",
     "Lstb_image_write",
     "DSean Barrett  \xC2\xB7  public domain or MIT",
     "DScreenshots in the offline test mode",
@@ -3106,8 +3387,18 @@ static void draw_credits(void) {
 }
 
 int ui_settings_rows(void) {
-    return NSETTINGS + (g_single_stick || g_access_readable || g_access_toast_ms != 1600 ||
+    return settings_visible_count() + (g_single_stick || g_access_readable || g_access_toast_ms != 1600 ||
                         g_access_repeat != ACCESS_REPEAT_NORMAL || g_access_layer_mode != ACCESS_LAYER_HOLD);
+}
+
+int ui_settings_entry(int row) {
+    if (row < 0 || row >= ui_settings_rows()) return -1;
+    return row == settings_visible_count() ? NSETTINGS : settings_row_at(row);
+}
+
+static int settings_rows_on_screen(void) {
+    int rows = (SCREEN_H - hint_height() - 22 - 56) / 52, n = ui_settings_rows();
+    return rows < 1 ? 1 : rows > n ? n : rows;
 }
 
 static void draw_settings(void) {
@@ -3115,6 +3406,20 @@ static void draw_settings(void) {
     if (g_ui.sub == 2) { draw_audio(); return; }
     if (g_ui.sub == 4) { draw_gain(); return; }
     if (g_ui.sub == 5) { draw_stems_page(); return; }
+    if (g_ui.sub == 8) {
+        const char *info[]={"Connect stereo line-level timecode to inputs 1 and 2. Turn direct monitoring off.",
+          "Relative controls speed and direction. Absolute also follows needle position.",
+          "Select START to enable capture. Changing any option stops decoding."};
+        draw_rows_page("DVS DECODER",DVS_ROWS,dvs_name,dvs_value,info,3); return;
+    }
+    if (g_ui.sub == 7) {
+        const char *info[] = {"Use the same WiFi network and session on every device.",
+            g_set.single==3 ? "Choose HOST on the computer, DECK A and DECK B on the controllers." :
+                "Choose different players and matching mixer settings.",
+            g_set.single==3 ? "Select CONNECT on all three. The host plays both decks." :
+                "Select CONNECT on both players."};
+        draw_rows_page("SYNC OVER WIFI",LINK_ROWS,link_name,link_value,info,3); return;
+    }
     if (g_ui.sub == 6) { draw_layout_page(); return; }
     if (g_ui.sub == 3) { draw_credits(); return; }
     nav_backdrop();
@@ -3124,16 +3429,14 @@ static void draw_settings(void) {
     /* A scrolling list: the visible row count comes from the screen height,
      * so other resolutions only change how many rows show at once. */
     const int top = 56, row_h = 52, hint_y = SCREEN_H - hint_height(), bottom = hint_y - 22, n = ui_settings_rows();
-    int rows = (bottom - top) / row_h; if (rows < 1) rows = 1; if (rows > n) rows = n;
+    const int rows = settings_rows_on_screen();
     if (g_ui.set_sel >= n) g_ui.set_sel = n - 1;
-    if (g_ui.set_sel < g_ui.set_scroll) g_ui.set_scroll = g_ui.set_sel;
-    if (g_ui.set_sel >= g_ui.set_scroll + rows) g_ui.set_scroll = g_ui.set_sel - rows + 1;
-    if (g_ui.set_scroll > n - rows) g_ui.set_scroll = n - rows;
-    if (g_ui.set_scroll < 0) g_ui.set_scroll = 0;
+    list_window(g_ui.set_sel, n, rows, &g_ui.set_scroll);
     char b[64];
     for (int r = 0; r < rows; r++) {
-        int i = g_ui.set_scroll + r;
-        int y = top + r * row_h, sel = i == g_ui.set_sel;
+        int row = g_ui.set_scroll + r;
+        int i = ui_settings_entry(row);
+        int y = top + r * row_h, sel = row == g_ui.set_sel;
         if (sel) { nav_select(0, y, SCREEN_W, row_h - 3); col(nav_fg(TEXT)); fill(0, y, 4, row_h - 3); }
         else { col(PANEL); fill(0, y + row_h - 3, SCREEN_W, 1); }
         int fxrow = i >= SET_FX_AU && i <= SET_FX_BD;
@@ -3170,12 +3473,7 @@ static void draw_settings(void) {
         if (i == SET_MAPPING || i == SET_AUDIO || i == SET_CREDITS || i == SET_GAIN) { col(LINE); fill(10, y + 10, 4, row_h - 23); }
     }
     /* scrollbar + position */
-    if (n > rows) {
-        int th = rows * row_h - 3, bh = th * rows / n;
-        int by = top + (th - bh) * g_ui.set_scroll / (n - rows);
-        col(LINE); fill(SCREEN_W - 6, top, 4, th);
-        col(DIM); fill(SCREEN_W - 6, by, 4, bh);
-    }
+    scrollbar(top, rows, row_h, n, g_ui.set_scroll);
     snprintf(b, sizeof b, "%d / %d   \xC2\xB7   saved to data/settings.conf", g_ui.set_sel + 1, n);
     text_c(F_SEMI, nav_size(13), SCREEN_W / 2, bottom + 3, nav_fg(FAINT), b);
     draw_hints(hint_y);
@@ -3183,48 +3481,530 @@ static void draw_settings(void) {
 
 /* ---- frame --------------------------------------------------------------- */
 
+/* Single player. Drawing records the same bounds used for pointer events. */
+enum { OPEN_HOT = NACT, OPEN_PERFORMANCE, MIX_FADER };
+static struct { SDL_Rect rect; int action; } hitboxes[2][32];
+static int counts[2], pointers[2];
+#define pointer_action pointers[screen_index]
+#define player_keys hitboxes[screen_index]
+#define player_count counts[screen_index]
+static int player_unit(void) { return SCREEN_H < 560 ? 46 : SCREEN_H > 740 ? 66 : 56; }
+
+static void player_key(int x, int y, int w, int h, const char *title, const char *hint, Col accent, int act) {
+    if (player_count >= 32) return;
+    player_keys[player_count].rect = (SDL_Rect){x,y,w,h};
+    player_keys[player_count++].action = act;
+    int held = mapping_action_held(act);
+    surface(x+2,y+2,w-4,h-4);
+    if (held) { Col pc = accent; pc.a = 210; col(pc); fill(x+3, y+3, w-6, h-7); }
+    col(held ? TEXT : LINE); frame(x+2,y+2,w-4,h-4);
+    col(accent); fill(x+3,y+h-6,w-6,3);
+    int fs = h < 36 || w<76 ? 14 : h > 74 ? 23 : 19;
+    text_c(F_BOLD,fs,x+w/2,y+(h-fs-(hint ? 17 : 0))/2-3,held ? BG : TEXT,title);
+    if (hint) text_c(F_SEMI,14,x+w/2,y+h/2+1,DIM,hint);
+}
+
+/* The upper half of the single-deck MIXER tile is deliberately display-only.
+ * It mirrors the compact channel strip in the full mixer without stealing a
+ * click from the actual MIXER button below it. */
+static void draw_single_mixer_status(int x, int y, int w, int h, const Deck *d, int side, int hpf_lock) {
+    surface(x + 2, y + 2, w - 4, h - 4);
+    col(LINE); frame(x + 2, y + 2, w - 4, h - 4);
+    char b[96], fx[80];
+    int cw = (w - 6) / 2, rh = (h - 6) / 2;
+    int cx[2] = { x + 3 + cw / 2, x + 3 + cw + (w - 6 - cw) / 2 };
+    int cy[2] = { y + 3 + rh / 2 - 5, y + 3 + rh + (h - 6 - rh) / 2 - 5 };
+    /* Keep each label inside its own cell; this prevents long FX names from
+     * drifting into the neighboring column on 480x320 and portrait layouts. */
+    #define STATUS_CELL(font,px,col_,colidx,rowidx,str_) do { \
+        float _mw = (float)cw - 6, _tw = text_w((font),(px),(str_)); \
+        text_fit((font),(px),cx[(colidx)] - fminf(_tw,_mw) / 2.f,cy[(rowidx)],_mw,(col_), (str_)); \
+    } while (0)
+    snprintf(b, sizeof b, "CH %c %d%%", 'A' + side, (int)lroundf(d->volume * 100));
+    STATUS_CELL(F_BOLD, 10, DECKC[side], 0, 0, b);
+    fx_label(fx, sizeof fx, 0, d->fx_amt);
+    STATUS_CELL(F_SEMI, 9, DIM, 1, 0, fx);
+    snprintf(b, sizeof b, "HPF LOCK %s", hpf_lock ? "ON" : "OFF");
+    STATUS_CELL(F_SEMI, 9, hpf_lock ? GOOD : DIM, 0, 1, b);
+    snprintf(b, sizeof b, "EQ LOW CUT %s", d->eq_kill[2] ? "ON" : "OFF");
+    STATUS_CELL(F_SEMI, 9, d->eq_kill[2] ? BARC : DIM, 1, 1, b);
+    #undef STATUS_CELL
+    col(LINE); vline(x + 3 + cw, y + 5, y + h - 5); SDL_RenderDrawLine(R, x + 5, y + 3 + rh, x + w - 5, y + 3 + rh);
+}
+
+int ui_settings_row_at(int y) {
+    const int top = 56, row_h = 52;
+    if (y < top || y >= top + settings_rows_on_screen() * row_h) return -1;
+    int row = g_ui.set_scroll + (y - top) / row_h;
+    return row >= 0 && row < ui_settings_rows() ? row : -1;
+}
+
+void ui_settings_hover(int y) {
+    int row = ui_settings_row_at(y);
+    if (row >= 0) g_ui.set_sel = row;
+}
+
+static int editor_hotcue_held(int slot) {
+    if (!g_ui.start_held) return 0;
+    for (int b = 0; b < B_COUNT; b++)
+        if (g_ui.pad_held[b] && mapping_hotcue_slot(LAYER_START, b) == slot) return 1;
+    return 0;
+}
+
+static void draw_editor_hotcue_row(int y, int h) {
+    for (int i = 0; i < 9; i++) {
+        int x = i * SCREEN_W / 9, w = SCREEN_W / 9;
+        if (i == 8) {
+            int held = g_ui.start_held && g_ui.pad_held[B_L3];
+            surface(x + 2, y + 2, w - 4, h - 4);
+            if (held) { Col pc = BARC; pc.a = 210; col(pc); fill(x + 3, y + 3, w - 6, h - 7); }
+            col(held ? TEXT : BARC); frame(x + 2, y + 2, w - 4, h - 4);
+            col(BARC); fill(x + 3, y + h - 6, w - 6, 3);
+            text_c(F_BOLD, 14, x + w / 2, y + h / 2 - 10, held ? BG : TEXT, "CLEAR ALL");
+            text_c(F_SEMI, 11, x + w / 2, y + h / 2 + 9, held ? BG : BARC, "START+L3");
+            continue;
+        }
+        int held = editor_hotcue_held(i);
+        Col ac = hotcue_color(i);
+        surface(x + 2, y + 2, w - 4, h - 4);
+        if (held) { Col pc = ac; pc.a = 210; col(pc); fill(x + 3, y + 3, w - 6, h - 7); }
+        col(held ? TEXT : LINE); frame(x + 2, y + 2, w - 4, h - 4);
+        col(ac); fill(x + 3, y + h - 6, w - 6, 3);
+        char b[16]; snprintf(b, sizeof b, "HOT CUE %d", i + 1);
+        text_c(F_BOLD, h > 40 ? 17 : 14, x + w / 2, y + h / 2 - 10, held ? BG : TEXT, b);
+        text_c(F_SEMI, 12, x + w / 2, y + h / 2 + 9, held ? BG : DIM, i < 4 ? "D-PAD" : "FACE");
+    }
+}
+
+void player_click(int x, int y, int down) {
+    if (!down) {
+        if (pointer_action) mapping_action(pointer_action,0);
+        pointer_action = 0;
+        return;
+    }
+    if ((!layout_single_deck() && g_set.dual!=1) || (!screen_index && (g_ui.settings || g_ui.browser || g_ed.open))) return;
+    SDL_Point pt = {x,y};
+    for (int i=0; i<player_count; i++) {
+        SDL_Rect r = player_keys[i].rect;
+        if (!SDL_PointInRect(&pt,&r)) continue;
+        int a = player_keys[i].action;
+        if (g_set.dual==1 && a==ACT_MIXER) { g_set.placement ^= 1<<screen_index; return; }
+        if (screen_index) {
+            if (a>=ACT_A_CUE && a<=ACT_A_PFL) a+=ACT_B_CUE-ACT_A_CUE;
+            else if (a==ACT_PITCH_DOWN || a==ACT_PITCH_UP) {
+                deck_tempo_nudge(&g_eng.deck[1],a==ACT_PITCH_UP?.0005:-.0005); return;
+            } else if (a>=ACT_HOT1 && a<=ACT_HOT8) {
+                deck_hot(&g_eng.deck[1],4*g_ui.bank+a-ACT_HOT1); return;
+            }
+        }
+        if (a == OPEN_HOT || a==OPEN_PERFORMANCE) {
+            int page=a==OPEN_HOT?1:2;
+            if (page==2 && g_ui.hot_open==2) g_ui.hot_open=3;
+            else if (page==2 && g_ui.hot_open==3) g_ui.hot_open=0;
+            else g_ui.hot_open=g_ui.hot_open==page?0:page;
+            g_ui.mixer_open=0;
+        }
+        else if (a >= MIX_FADER) {
+            float v = fminf(1,fmaxf(0,1.f-(y-r.y-8.f)/(r.h-36)));
+            g_ui.mix_sel=a-MIX_FADER;
+            mixer_set(g_ui.mix_sel,v);
+        } else { pointer_action = a; mapping_action(a,1); }
+        return;
+    }
+}
+
+static AnalysisResult reference;
+static char reference_title[256],reference_artist[256],reference_key[16];
+static CoverArt reference_cover;
+static double reference_start;
+void guide_clear(void) {
+    free(reference.wave); reference=(AnalysisResult){0};
+}
+void guide_select(const char *path,const char *name) {
+    AnalysisResult r={0};
+    if (cache_load(g_lib.cache,path,&r) || !r.wave || r.wave_cols<=0) {
+        free(r.wave); ui_toast("Wait for track analysis before choosing a reference"); return;
+    }
+    guide_clear(); reference=r; reference_start=now_seconds();
+    library_tags(path,reference_title,sizeof reference_title,reference_artist,sizeof reference_artist,
+              reference_key,sizeof reference_key);
+    if (!reference_title[0]) snprintf(reference_title,sizeof reference_title,"%s",name);
+    cover_load(&reference_cover,path);
+    if (getenv("OD2_TEST")) reference_start-=8;
+    else ui_toast("Reference running at %.2f BPM",r.bpm);
+}
+static int guide_height(void) {
+    if (layout_single_deck() || g_set.dual==1) return (int)fmax(28,fmin(72,SCREEN_H*.086));
+    return 0;
+}
+static void draw_guide(int y,int h,int other) {
+    int width=SCREEN_W,cx=width/2,cy=y+h/2;
+    double now=now_seconds(),bpm=0,phase=0,pos=0,speed=1,age=0;
+    const unsigned char *wave=NULL;
+    const char *title=NULL;
+    int cols=0,remote=0;
+    if (remote_library_client()) {
+        Deck *d=&remote_decks[other];
+        if(d->track) {
+            wave=d->track->wave; cols=d->track->wave_cols;
+            pos=remote_seconds(other); speed=deck_view_speed(d);
+            bpm=deck_bpm(d); phase=(pos-d->track->first_beat)*d->track->bpm/60;
+            title=d->track->title;
+        }
+    } else if (layout_single_multiplayer() && peer_guide.valid) {
+        remote=1; title=peer_guide.title; bpm=peer_guide.bpm;
+        age=peer_guide.playing?fmax(0,now-peer_guide.when):0;
+        phase=peer_guide.phase+age*bpm/60;
+    } else if (g_set.single==1 && reference.wave) {
+        wave=reference.wave; cols=reference.wave_cols; bpm=reference.bpm;
+        pos=fmod(reference.default_cue+now-reference_start,cols/WAVE_CPS);
+        phase=(pos-reference.first_beat)*bpm/60;
+        title=reference_title;
+    } else if (g_set.dual==1 && g_eng.deck[other].track) {
+        Deck *d=&g_eng.deck[other];
+        wave=d->track->wave; cols=atomic_load(&d->track->wave_cols);
+        speed=deck_view_speed(d); pos=g_disp[other]; bpm=deck_bpm(d);
+        phase=(pos-d->track->first_beat)*d->track->bpm/60;
+        title=d->track->title;
+    }
+    surface(0,y,width,h);
+    col(LINE); fill(0,cy,width,1); fill(0,y+h-1,width,1);
+    if (!title) {
+        text_c(F_SEMI,14,cx,cy-8,DIM,g_set.single==1?"B IN BROWSER  /  SELECT REFERENCE":other?"DECK B  /  WAITING FOR TRACK":"DECK A  /  WAITING FOR TRACK");
+        return;
+    }
+    if (wave && remote_library_client()) {
+        /* Batch the reference strip by band, even on software renderers. */
+        const Col colors[NBANDS]={W_LOW,W_MID,W_HIGH};
+        float gain=remote_decks[other].track->wave_gain;
+        double step=g_ui.zoom*speed*WAVE_CPS/width;
+        for(int base=0;base<width;base+=512) {
+            SDL_Rect spans[NBANDS][256];
+            int counts[NBANDS]={0};
+            for(int x=base;x<width && x<base+512;x+=2) {
+                int start=(int)floor(pos*WAVE_CPS+(x-cx)*step);
+                int end=start+1+(int)(2*step);
+                uint8_t peak[NBANDS]={0};
+                for(int i=start<0?0:start;i<cols && i<end;i++)
+                    for(int b=0;b<NBANDS;b++)
+                        if(wave[i*NBANDS+b]>peak[b]) peak[b]=wave[i*NBANDS+b];
+                for(int b=0;b<NBANDS;b++) {
+                    int a=band_h(peak[b],gain*BANDG[b],h/2-2);
+                    if(a) spans[b][counts[b]++]=(SDL_Rect){x,cy-a,2,a*2};
+                }
+            }
+            for(int b=0;b<NBANDS;b++) if(counts[b]) {
+                col(colors[b]); SDL_RenderFillRects(R,spans[b],counts[b]);
+            }
+        }
+    } else {
+    col(DECKC[other]);
+    for (int x=0;x<width;x+=2) {
+        double dt=(x-cx)*g_ui.zoom/width;
+        int peak=0;
+        if (remote) {
+            int k=(int)floor(GUIDE_BINS/2+(dt+age)*50);
+            if ((unsigned)k<GUIDE_BINS) peak=peer_guide.wave[k];
+        } else if (wave) {
+            int k=(int)floor((pos+dt*speed)*WAVE_CPS);
+            int end=k+1+(int)(2*g_ui.zoom*speed*WAVE_CPS/width);
+            for (;k<end;k++) if ((unsigned)k<(unsigned)cols)
+                for (int j=0;j<NBANDS;j++) if (wave[k*NBANDS+j]>peak) peak=wave[k*NBANDS+j];
+        }
+        int a=peak*(h-6)/400; if (a>h/2-2) a=h/2-2;
+        if (a) fill(x,cy-a,2,2*a);
+    }
+    }
+    if (bpm>0) {
+        double step=60.*width/(bpm*g_ui.zoom);
+        col(DIM);
+        for (double x=cx+(ceil(phase)-phase)*step; x<width; x+=step) fill((int)x,y+1,1,h-2);
+        for (double x=cx+(ceil(phase)-phase-1)*step; x>=0; x-=step) fill((int)x,y+1,1,h-2);
+    }
+    char caption[300];
+    snprintf(caption,sizeof caption,"%s  %.2f   %s",g_set.single==1?"REF":other?"B":"A",bpm,title);
+    col(PANEL); fill(0,y,cx-14,18);
+    text_fit(F_SEMI,14,5,y,cx-20,TEXT,caption);
+    col(TEXT); fill(cx-1,y,2,h);
+}
+
+/* Two equal track headers. Letter and color stay with the physical player
+ * when tempo control moves. Only the current screen's transport is active. */
+static void header_cover(int side,int x,int y,int n,const CoverArt *art) {
+    CoverTexture *cache=&covers[screen_index][side];
+    if (art && art->valid) {
+        if (!cache->texture)
+            cache->texture=SDL_CreateTexture(R,SDL_PIXELFORMAT_RGB565,SDL_TEXTUREACCESS_STATIC,COVER_SIDE,COVER_SIDE);
+        if (cache->texture && (!cache->last.valid || memcmp(art->pixels,cache->last.pixels,sizeof art->pixels))) {
+            if (SDL_UpdateTexture(cache->texture,NULL,art->pixels,2*COVER_SIDE)==0) cache->last=*art;
+            else cache->last.valid=0;
+        }
+        if (cache->texture && cache->last.valid) {
+            SDL_Rect dst={x,y,n,n};
+            SDL_RenderCopy(R,cache->texture,NULL,&dst);
+            return;
+        }
+    }
+    /* Empty sleeve and record for untagged tracks. */
+    Col accent=DECKC[side];
+    col(mixc(PANEL,accent,.15f)); fill(x,y,n,n);
+    float r=n*.44f,cx=x+n*.5f,cy=y+n*.5f;
+    ball(cx,cy,r,r,-.45f,-.45f,rgba(66,70,78,255),rgba(9,9,12,255));
+    ball(cx,cy,r*.36f,r*.36f,0,0,accent,accent);
+    ball(cx,cy,1.5f,1.5f,0,0,BLACK_,BLACK_);
+}
+
+static void track_header(int side,int role,int height) {
+    /* Each title gets a quarter of the header. The four transport controls
+     * share the remaining half, including in paired play. */
+    int x=side*SCREEN_W/4,end=(side+1)*SCREEN_W/4;
+    int local=side==role, badge=height*2/5, square=height-12;
+    const Deck *deck=remote_library_client()?&remote_decks[side]:local?&g_eng.deck[screen_index]:g_set.dual==1?&g_eng.deck[side]:NULL;
+    const Track *track=deck?deck->track:NULL;
+    const CoverArt *art=NULL;
+    const char *title="No track",*artist="Open BROWSE";
+    int key=-1, shift=0;
+    if (track) {
+        title=track->title; artist=track->artist;
+        int ready=atomic_load_explicit(&track->analysed,memory_order_acquire);
+        key=key_resolve(track->key,ready?track->key_det:-1);
+        shift=deck->key_shift;
+        if (atomic_load_explicit(&track->cover_ready,memory_order_acquire)) art=&track->cover;
+    } else if (!local && g_set.single==1) {
+        if (reference.wave) {
+            title=reference_title; artist=reference_artist; art=&reference_cover;
+            key=key_resolve(reference_key,reference.key);
+        } else { title="Reference"; artist="B in browser"; }
+    } else if (!local && g_set.single==2) {
+        if (peer_guide.valid) {
+            title=peer_guide.title; artist=peer_guide.artist; art=&peer_guide.cover;
+            key=key_resolve(peer_guide.key,peer_guide.detected_key); shift=peer_guide.key_shift;
+        } else artist=link_connected()?"Waiting for track":"Waiting for link";
+    }
+    Col dc=DECKC[side];
+    col(local?dc:mixc(PANEL,dc,.15f)); fill(x,0,badge,height);
+    text_c(F_BOLD,20,x+badge/2,(height-20)/2,
+           local?(lum(dc)>.51f?BLACK_:WHITE_):dc,side?"B":"A");
+    header_cover(side,x+badge+5,6,square,art);
+    int left=x+badge+square+11,width=end-left-5;
+    text_fit(F_BOLD,height<52?17:20,left,height/2-22,width,TEXT,title);
+    if (track || art) {
+        char short_key[12]="--";
+        if (key>=0) key_short((key/12)*12+(key+shift+12)%12,short_key,sizeof short_key);
+        if (shift) snprintf(short_key+strlen(short_key),sizeof short_key-strlen(short_key)," %+d",shift);
+        int pad=(int)ceilf(text(F_BOLD,15,left,height/2+2,dc,short_key))+7;
+        left+=pad; width-=pad;
+    }
+    if (width>12) text_fit(F_SEMI,15,left,height/2+2,width,DIM,artist);
+    if (layout_single_multiplayer() && link_connected() && !link_external() && local!=link_master()) {
+        player_keys[player_count].rect=(SDL_Rect){x,0,end-x,height};
+        player_keys[player_count++].action=ACT_SYNC_MASTER;
+    }
+    col(local?dc:LINE); fill(x,height-2,end-x,2);
+}
+
+static void draw_player(void) {
+    int side=assigned_deck_b(), remote=remote_library_client();
+    Deck *d=remote?&remote_decks[side]:&g_eng.deck[screen_index];
+    const Deck *status_d=remote?&g_eng.deck[0]:d;
+    int status_hpf=remote?remote_decks[side].hpf_lock:d->hpf_lock;
+    Track *t=d->track;
+    if(remote) {
+        static unsigned seen[2];
+        if(seen[screen_index]!=remote_revision[side]) {
+            g_wr[0].t=NULL; g_ovt[0].t=NULL;
+            seen[screen_index]=remote_revision[side];
+        }
+        g_disp[0]=remote_seconds(side);
+    }
+    int u = player_unit(), w = SCREEN_W, h = SCREEN_H;
+    int top = 2*u+28+guide_height(), bottom = h-3*u;
+    int strip = g_set.dual && mixer_visible() ? MIX_H : 0;
+    if (strip) draw_mixer(bottom-strip);
+    char b[64], bpm[24] = "--.--", remain[24] = "--:--.-";
+    int role = screen_index || assigned_deck_b();
+    Col dc = DECKC[role];
+    player_count = 0;
+    draw_guide(2*u+28,guide_height(),!role);
+    surface(0,0,w,u);
+    track_header(0,role,u);
+    track_header(1,role,u);
+    if (t) {
+        fmt_time(remain,sizeof remain,deck_length(d)-g_disp[screen_index],1);
+        if (deck_bpm(d)>0) snprintf(bpm,sizeof bpm,"%.2f",deck_bpm(d));
+    }
+    const char *buttons[]={"MT","SYNC","PFL","BROWSE"};
+    const int actions[]={ACT_A_KEYLOCK,ACT_A_SYNC,ACT_A_PFL,ACT_BROWSER};
+    Col accents[]={d->keylock?dc:LINE,d->sync?dc:LINE,g_eng.pfl[screen_index]?LOOPC:LINE,dc};
+    for (int i=0;i<4;i++) {
+        int x=w*(4+i)/8, end=w*(5+i)/8;
+        player_key(x,0,end-x,u,buttons[i],NULL,accents[i],actions[i]);
+    }
+    snprintf(b,sizeof b,"%+.2f%%",100*d->tempo);
+    const char *labels[] = {"REMAIN","QUANTIZE","PLAYER","TEMPO","BPM"};
+    char grid[12]="ON";
+    if (!g_eng.quantize) strcpy(grid,"OFF");
+    else if (g_set.quant_div>1) snprintf(grid,sizeof grid,"1/%d",g_set.quant_div);
+    const char *values[] = {remain,grid,d->reverse?"REV":d->slipping?"SLIP":d->vinyl?"VINYL":d->slip?"SLIP ON":d->playing?"PLAYING":d->play_wait?"WAIT":"READY",b,bpm};
+    int centers[] = {9,29,47,66,89};
+    if (STYLE==STYLE_BEVEL || fabsf(lum(TEXT)-lum(BG))<.4f) surface(0,u,w,u);
+    for (int i=0;i<5;i++) {
+        int x=w*centers[i]/100;
+        text_c(F_SEMI,14,x,u+2,DIM,labels[i]);
+        Col c=i==1?LOOPC:i==2?dc:TEXT;
+        if (fabsf(lum(c)-lum(PANEL))<.35f) c=mixc(c,TEXT,.65f);
+        text_c(F_BOLD,22,x,u+19,c,values[i]);
+    }
+    for (int i=0;i<10;i++) {
+        col(g_ui.vu[screen_index]*10>i ? (i>7?BARC:GOOD) : LINE);
+        fill(w-19,2*u-(i+1)*(u/10),13,u/10-1);
+    }
+    if (!g_ui.mixer_open || !mixer_visible()) draw_phase(2*u);
+    if (!g_set.dual && g_ui.mixer_open && mixer_visible()) {
+        const char *labs[] = {"GAIN","HI","MID","LOW","VOL"};
+        int count=mixer_count();
+        for (int i=0;i<count;i++) {
+            int x = w*i/count, width = w*(i+1)/count-x, height = WAVE_H;
+            float v = mixer_value(i);
+            Col accent = !mixer_allowed(i) ? FAINT : i<10 ? DECKC[i/5] : LOOPC;
+            player_keys[player_count].rect = (SDL_Rect){x,top,width,height};
+            player_keys[player_count++].action = MIX_FADER+i;
+            int y = top+8+(int)((height-36)*(1-v));
+            if (i==g_ui.mix_sel) { col(accent); frame(x+1,top,width-2,height); }
+            col(LINE); fill(x+width/2-2,top+8,4,height-36);
+            col(accent); fill(x+width/2-16,y-3,32,6);
+            if (i<10) snprintf(b,sizeof b,"%c %s",'A'+i/5,labs[i%5]);
+            else snprintf(b,sizeof b,"%s",i==10?"CROSS":"MAIN");
+            text_c(F_BOLD,14,x+width/2,top+height-21,TEXT,b);
+            if (i==g_ui.mix_sel) {
+                if (i==0 || i==5) snprintf(b,sizeof b,"GAIN %+.1f dB",24*v-12);
+                else if (i==11) snprintf(b,sizeof b,"MASTER %+.1f dB",18*v-12);
+                else snprintf(b,sizeof b,"%.1f%%",100*v);
+                col(PANEL); fill(w/2-90,top-27,180,25);
+                text_c(F_BOLD,16,w/2,top-24,accent,mixer_allowed(i)?b:"LOCKED");
+            }
+        }
+    } else draw_wave(d,top,WAVE_H);
+    draw_overview(d,bottom-strip-36);
+    int edge[] = {0,12,24,34,52,62,74,88,100};
+    int acts[] = {ACT_A_JUMP_BACK,ACT_A_JUMP_FWD,ACT_A_LOOP_HALF,ACT_A_LOOP,ACT_A_LOOP_X2,ACT_PITCH_DOWN,ACT_A_TEMPO0,ACT_PITCH_UP};
+    char back[16],fwd[16],loop[16];
+    double jump = g_set.dual ? 16 : g_set.jump_beats;
+    snprintf(back,sizeof back,"-%g",jump);
+    snprintf(fwd,sizeof fwd,"+%g",jump);
+    if (d->loop_beats<=0) snprintf(loop,sizeof loop,"4");
+    else if (d->loop_beats<1) snprintf(loop,sizeof loop,"1/%g",1/d->loop_beats);
+    else snprintf(loop,sizeof loop,"%g",d->loop_beats);
+    const char *titles[] = {back,fwd,"1/2",loop,"x2","-","0%","+"};
+    const char *hints[] = {"JUMP","JUMP",NULL,d->loop_on?"EXIT":"LOOP",NULL,"TEMPO","RESET","TEMPO"};
+    if (g_ui.start_held || g_active_layer == LAYER_START) {
+        for (int i = 0; i < 8; i++) {
+            char hb[8]; snprintf(hb, sizeof hb, "HOT %d", i + 1);
+            player_key(i * w / 8, bottom, w / 8, u, hb, i < 4 ? "D-PAD" : "FACE", hotcue_color(i), ACT_HOT1 + i);
+        }
+    } else if (g_ui.hot_open==3 && layout_single_deck()) {
+        int actions[]={ACT_SHIFT_DOWN,ACT_SHIFT_RESET,ACT_SHIFT_UP,ACT_REV_TOGGLE,ACT_SLIP_REV,ACT_JUMP_SMALL,ACT_JUMP_BIG,ACT_QUANTIZE};
+        const char *labels[]={"-1","RESET","+1","REV","SLIP","1/2","x2",grid};
+        const char *hint[]={"KEY","KEY","KEY","TOGGLE","REV","JUMP","JUMP","GRID"};
+        for (int i=0;i<8;i++)
+            player_key(i*w/8,bottom,w/8,u,labels[i],hint[i],i==3 && d->reverse?GOOD:i<3?LOOPC:dc,actions[i]);
+    } else if (g_ui.hot_open==2 && layout_single_deck()) {
+        int actions[]={ACT_LOOP_IN,ACT_LOOP_OUT,ACT_ROLL,ACT_SLIP,ACT_VINYL,ACT_MEM_PREV,ACT_MEM_SAVE,ACT_MEM_NEXT};
+        const char *label[]={"IN","OUT","ROLL","SLIP","VINYL","PREV","SAVE","NEXT"};
+        for (int i=0;i<8;i++)
+            player_key(i*w/8,bottom,w/8,u,label[i],i>=5?"MEMORY":NULL,
+                i==3 && d->slip?GOOD:i==4 && d->vinyl?GOOD:i<3?LOOPC:dc,actions[i]);
+    } else if (g_ui.hot_open==1) {
+        for (int i=0;i<5;i++) {
+            int slot = 4*g_ui.bank+i;
+            snprintf(b,sizeof b,"%c",'A'+slot);
+            int set = d->cues.mask & (1u<<slot);
+            player_key(i*w/5,bottom,w/5,u,i==4?"BANK":b,i==4?(g_ui.bank?"E-H":"A-D"):set?"CALL":"STORE",
+                       set?dc:LINE,i==4?ACT_BANK:ACT_HOT1+i);
+        }
+    } else for (int i=0;i<8;i++) {
+        int x=w*edge[i]/100;
+        player_key(x,bottom,w*edge[i+1]/100-x,u,titles[i],hints[i],i<2?dc:i<5?LOOPC:FAINT,acts[i]);
+    }
+    int n = g_set.dual || mixer_visible() ? 4 : 3;
+    player_key(0,bottom+u,w/n,2*u,"CUE",NULL,CUEC,ACT_A_CUE);
+    player_key(w/n,bottom+u,w/n,2*u,d->playing?"PAUSE":"PLAY",NULL,GOOD,ACT_A_PLAY);
+    if (layout_single_deck()) {
+        player_key(2*w/n,bottom+u,w/n,u,"HOT CUE",NULL,g_ui.hot_open==1?GOOD:LOOPC,OPEN_HOT);
+        player_key(2*w/n,bottom+2*u,w/n,u,g_ui.hot_open==2?"PERFORM 1/2":g_ui.hot_open==3?"PERFORM 2/2":"PERFORM",NULL,g_ui.hot_open>=2?GOOD:dc,OPEN_PERFORMANCE);
+    } else player_key(2*w/n,bottom+u,w/n,2*u,"HOT CUE",NULL,LOOPC,OPEN_HOT);
+    if (n==4) {
+        int mx = 3*w/n, mw = w/n;
+        if (layout_single_deck()) {
+            draw_single_mixer_status(mx, bottom + u, mw, u, status_d, role, status_hpf);
+            player_key(mx, bottom + 2*u, mw, u, "MIXER", NULL, dc, ACT_MIXER);
+        } else player_key(mx, bottom+u,mw,2*u,"MIXER",NULL,dc,ACT_MIXER);
+    }
+    access_status(8, top + 24, layout_single_deck() ? role : g_stick_focus, 0);
+}
+
+static void draw_double_deck(void) {
+    const int hh = HDR_H + 2, wy = hh + 36;
+    const int wh = WAVE_H, yp = wy + wh + 2, yb = yp + 28, yo = yb + wh + 4;
+    draw_header(&g_eng.deck[0], 0);
+    draw_overview(&g_eng.deck[0], hh);
+    draw_wave(&g_eng.deck[0], wy, wh);
+    draw_phase(yp);
+    draw_wave(&g_eng.deck[1], yb, wh);
+    draw_overview(&g_eng.deck[1], yo);
+    draw_header(&g_eng.deck[1], yo + 34);
+    int mix = mixer_visible() ? MIX_H : 0;
+    if (mix) draw_mixer(yo + 34 + HDR_H + 4);
+    if (g_hints_on) draw_pane_hints(yo + 34 + HDR_H + 4 + mix + 2, IC_DECK);
+    access_status(8, (g_single_stick && g_stick_focus ? yb : wy) + 24, g_stick_focus, 0);
+}
+
 void ui_draw(SDL_Renderer *r) {
     if (R != r) { R = r; }
+    if (draw_splash()) return;
     double now = now_seconds();
     for (int k = 0; k < 2; k++) {
         const Deck *d = &g_eng.deck[k];
         g_disp[k] = d->track ? deck_display_pos(k, now) / d->track->rate : 0;
     }
-    if (g_set.lay_hints != g_hints_on || g_hint_reserve != hint_height() + 2) {
-        g_hints_on = g_set.lay_hints;
-        g_hint_reserve = hint_height() + 2;
-        g_wave_h = (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - MIX_H - (g_hints_on ? g_hint_reserve : 0)) / 2;
-        g_edwave_h = g_compact ? SCREEN_H - 112 - hint_height() - 46 : 270 + (SCREEN_H - 720) - (hint_height() - 44);
+    g_hints_on = g_set.lay_hints;
+    int mix = mixer_visible() ? MIX_H : 0;
+    int player = layout_single_deck() || g_set.dual==1;
+    int height = player ? SCREEN_H - 5*player_unit() - 64 - guide_height() - (g_set.dual ? mix : 0) :
+        (SCREEN_H - (HDR_H + 2) - 36 - 2 - 28 - 4 - 34 - (HDR_H + 4) - mix - (g_hints_on ? hint_height() + 2 : 0)) / 2;
+    int editor = editor_visible();
+    int edheight = editor ? editor_wave_height() : g_edwave_h;
+    if (height < 1) height = 1;
+    if (edheight < 1) edheight = 1;
+    if (height != g_wave_h || edheight != g_edwave_h || (!layout_single_deck() && !g_wr[1].px)) {
+        g_wave_h = height;
+        g_edwave_h = edheight;
         textures_reset();
     }
     col(BG); SDL_RenderClear(R);
     g_halo = 0;                                     /* backdrop() turns it on for the busy scenes */
-    if (g_ui.settings) { draw_settings(); }
-    else if (g_ed.open) { draw_editor(); }
-    else if (g_ui.browser) { draw_browser(); }
-    else {
-        /* rows top to bottom; the two waveforms share the spare height
-         * (at 720: 0, 76, 112, 264, 292, 446, 480, 558, 676) */
-        const int hh = HDR_H + 2, wy = hh + 36;
-        const int wh = WAVE_H, yp = wy + wh + 2, yb = yp + 28, yo = yb + wh + 4;
-        draw_header(&g_eng.deck[0], 0);
-        draw_overview(&g_eng.deck[0], hh);
-        draw_wave(&g_eng.deck[0], wy, wh);
-        draw_phase(yp);
-        draw_wave(&g_eng.deck[1], yb, wh);
-        draw_overview(&g_eng.deck[1], yo);
-        draw_header(&g_eng.deck[1], yo + 34);
-        draw_mixer(yo + 34 + HDR_H + 4);
-        if (g_hints_on) draw_hints(yo + 34 + HDR_H + 4 + MIX_H + 2);
-        access_status(8, (g_single_stick && g_stick_focus ? yb : wy) + 24, 1, 0);
+    if (!screen_index && g_ui.settings) { draw_settings(); }
+    else if (screen_index && g_set.dual==2) {
+        if (editor) draw_editor();
+        else {
+            g_sh -= mix;
+            draw_browser();
+            g_sh += mix;
+            if (mix) draw_mixer(g_sh-mix);
+        }
     }
+    else if (editor) { draw_editor(); }
+    else if (!screen_index && g_set.dual!=2 && g_ui.browser) { draw_browser(); }
+    else if (player) draw_player();
+    else draw_double_deck();
     text_flush();                                   /* everything above lies over text */
     if (g_ui.toast[0] && SDL_TICKS_PASSED(g_ui.toast_until, SDL_GetTicks()) &&
-        !(g_ui.settings && g_ui.sub == 1 && ui_mapping_capturing())) {
+        !(!screen_index && g_ui.settings && g_ui.sub == 1 && ui_mapping_capturing())) {
         int fs = nav_size(20);
         float w = text_w(F_SEMI, fs, g_ui.toast) + 40;
         if (w > SCREEN_W - 16) w = SCREEN_W - 16;
-        int x = (int)((SCREEN_W - w) / 2), y = HDR_H + 38 + WAVE_H - 10;   /* over the phase row (252 at 720) */
+        int x = (int)((SCREEN_W - w) / 2);
+        int y = player ? SCREEN_H / 2 - 25 : HDR_H + 38 + WAVE_H - 10;
         cola(g_access_readable ? BLACK_ : PANEL, g_access_readable ? 255 : 240); fill(x, y, (int)w, 50);
         col(nav_fg(LINE)); frame(x, y, (int)w, 50);
         if (w < SCREEN_W - 16) text_c(F_SEMI, fs, SCREEN_W / 2, y + 12, nav_fg(TEXT), g_ui.toast);
