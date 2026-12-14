@@ -73,6 +73,18 @@ static SDL_Joystick *g_joy;
 static SDL_GameController *g_gc;          /* desktop: any standard gamepad, by position */
 static int g_desktop;                      /* not started by the PortMaster launcher */
 static int g_pad_native;                   /* raw joystick indices (ROCKNIX map / pad.conf) */
+int g_single_stick, g_stick_focus, g_fine_scrub; /* read by UI */
+static int g_stick_disabled, g_stick_swap;
+static float g_deadzone = 0.14f;
+static int g_select_alone, g_select_screen, g_stick_neutral_required;
+static int g_click_slot = -1;
+
+static void stick_config(void) {
+    g_single_stick = !strcmp(envs("OD2_STICK_LAYOUT", "dual"), "single");
+    g_stick_disabled = envi("OD2_STICK_DISABLED", 0);
+    g_stick_swap = envi("OD2_STICK_SWAP_AXES", 0);
+    g_deadzone = fmaxf(0.f, fminf(0.95f, envf("OD2_DEADZONE", 0.14f)));
+}
 static int pad_native(void) {
     const char *p = getenv("OD2_PAD");
     if (p && !strcmp(p, "native")) return 1;
@@ -104,17 +116,25 @@ static void pad_config(void) {
 static float g_fake_axis[4]; static int g_fake_on;   /* test mode: stickAx= etc. */
 static float axis(int a) {
     float v;
+    if (g_stick_disabled || (g_single_stick && a >= 2)) return 0;
+    if (g_stick_swap) a ^= 1;
     if (g_fake_on) return g_fake_axis[a];
     if (g_gc) {
         static const SDL_GameControllerAxis ax[4] = { SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                       SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY };
         v = SDL_GameControllerGetAxis(g_gc, ax[a]) / 32767.f;
-    } else if (g_joy) v = SDL_JoystickGetAxis(g_joy, g_axis[a]) / 32767.f * g_inv[a];
+    } else if (g_joy) v = SDL_JoystickGetAxis(g_joy, g_axis[a]) / 32767.f;
     else return 0;
-    float dz = envf("OD2_DEADZONE", 0.14f), av = fabsf(v);
+    v *= g_inv[a];
+    float dz = g_deadzone, av = fabsf(v);
     if (av < dz) return 0;
     v = (v < 0 ? -1 : 1) * (av - dz) / (1 - dz);
     return v > 1 ? 1 : v < -1 ? -1 : v;
+}
+
+static int stick_centered(void) { return axis(0) == 0 && axis(1) == 0; }
+static int stick_screen(void) {
+    return g_ui.settings ? 3 : g_ed.open ? 2 : g_ui.browser ? 1 : 0;
 }
 
 /* ---- actions ------------------------------------------------------------- */
@@ -382,7 +402,8 @@ static void editor_continuous(float dt, const float *st) {
                 g_repeat_at[jb[i]] = now; editor_seek_beats(jn[i]);
             }
     }
-    float x = st[0], fx = st[2];
+    float x = g_single_stick && g_fine_scrub ? 0 : st[0];
+    float fx = g_single_stick ? (g_fine_scrub ? st[0] : 0) : st[2];
     if (x != 0 || fx != 0) editor_seek(editor_pos() + (x * fabsf(x) * 6.0 + fx * fabsf(fx) * 0.25) * dt);
 }
 
@@ -396,10 +417,12 @@ static int g_stick_used[2];
 static float reach_scale(int a, float v);
 static void select_gestures(void) {
     for (int k = 0; k < 2; k++) {
-        float x = axis(k * 2), y = axis(k * 2 + 1);
+        if (g_single_stick && (k != g_stick_focus || g_stick_neutral_required)) continue;
+        int ax = g_single_stick ? 0 : k * 2;
+        float x = axis(ax), y = axis(ax + 1);
         Deck *d = &g_eng.deck[k];
         if (fabsf(y) > fabsf(x) && fabsf(y) >= 0.25f) {     /* each direction locks on its own */
-            float s = -reach_scale(k * 2 + 1, y);
+            float s = -reach_scale(ax + 1, y);
             int dir = s > 0 ? 0 : 1;
             const char *nm = dir ? "DOWN" : "UP";
             if (g_ui.fx_lock[k][dir]) { g_ui.fx_lock[k][dir] = 0; ui_toast("DECK %c  %s FX UNLOCKED", 'A' + k, nm); }
@@ -408,7 +431,7 @@ static void select_gestures(void) {
                 ui_toast("DECK %c  %s FX LOCKED  (stick %s + SELECT to unlock)", 'A' + k, nm, dir ? "down" : "up");
             }
             g_stick_used[k] = 1;
-        } else if (fabsf(reach_scale(k * 2, x)) >= 0.75f) {
+        } else if (fabsf(reach_scale(ax, x)) >= 0.75f) {
             if (d->playing && d->track) { atomic_fetch_add(&d->spin_req, 1); ui_toast("DECK %c  BACKSPIN", 'A' + k); }
             g_stick_used[k] = 1;
         }
@@ -424,10 +447,23 @@ static int g_start_armed, g_start_used, g_start_map;
 static void press(int b) {
     Deck *A = &g_eng.deck[0], *B = &g_eng.deck[1];
     g_last_input = now_seconds();
+    if (g_single_stick && b == B_L3 && stick_screen() == 0) {
+        if (g_click_slot >= 0) return;
+        b = g_click_slot = g_stick_focus ? B_R3 : B_L3;
+    }
     g_held[b] = 1; g_down_at[b] = g_repeat_at[b] = SDL_GetTicks();
     if (b == B_START && !g_held[B_SELECT] && g_ui.settings && g_ui.sub == 1 && g_ui.map_wait) { g_start_map = 1; return; }
     if (b != B_START && b != B_SELECT) g_start_map = 0;
-    if (b == B_SELECT) { if (!g_ui.settings && !g_ed.open && !g_ui.browser) select_gestures(); return; }
+    if (b == B_SELECT) {
+        if (g_single_stick) {
+            g_select_screen = stick_screen();
+            g_select_alone = (g_select_screen == 0 || g_select_screen == 2) && stick_centered();
+            for (int i = 0; i < B_COUNT; i++) if (i != B_SELECT && g_held[i]) g_select_alone = 0;
+        }
+        if (stick_screen() == 0) select_gestures();
+        return;
+    }
+    g_select_alone = 0;
     if (g_held[B_SELECT] && b == B_START) { if (g_ui.settings) settings_save(); g_quit = 1; return; }
     if (g_ui.settings) { settings_press(b); return; }
     if (g_ed.open) { editor_press(b); return; }
@@ -442,7 +478,17 @@ static void press(int b) {
 
 static void release(int b) {
     g_last_input = now_seconds();
+    if (g_single_stick && b == B_L3 && g_click_slot >= 0) {
+        b = g_click_slot; g_click_slot = -1;
+    }
     g_held[b] = 0;
+    if (b == B_SELECT && g_single_stick) {
+        if (g_select_alone && g_select_screen == stick_screen() && stick_centered()) {
+            if (g_select_screen == 0) g_stick_focus ^= 1;
+            else if (g_select_screen == 2) g_fine_scrub ^= 1;
+        }
+        g_select_alone = 0;
+    }
     if (b == B_START && g_start_map) {                 /* mapping menu: START alone */
         g_start_map = 0;
         if (g_ui.settings && g_ui.sub == 1 && g_ui.map_wait) {
@@ -476,9 +522,26 @@ static void continuous(float dt) {
     Uint32 now = SDL_GetTicks();
     float st[4] = { axis(0), axis(1), axis(2), axis(3) };
     if (st[0] != 0 || st[1] != 0 || st[2] != 0 || st[3] != 0) g_last_input = now_seconds();
+    if (g_single_stick) {
+        static int screen = -1;
+        int current = stick_screen();
+        if (st[0] != 0 || st[1] != 0) {
+            g_select_alone = 0;
+            if (screen >= 0 && current != screen) g_stick_neutral_required = 1;
+        } else {
+            g_stick_neutral_required = 0;
+            g_stick_used[0] = g_stick_used[1] = 0;
+        }
+        screen = current;
+        if (g_stick_neutral_required) st[0] = st[1] = 0;
+    }
     for (int k = 0; k < 2; k++) {
         Deck *d = &g_eng.deck[k];
         float x = st[k * 2], y = st[k * 2 + 1];
+        if (g_single_stick && stick_screen() == 0) {
+            x = k == g_stick_focus ? st[0] : 0;
+            y = k == g_stick_focus ? st[1] : 0;
+        }
         float ftarget = 0;                             /* stick FX: + up effect, - down effect */
         if (g_stick_used[k]) {                         /* a gesture was made: wait for the centre */
             if (fabsf(x) < 0.15f && fabsf(y) < 0.15f) g_stick_used[k] = 0;
@@ -498,7 +561,7 @@ static void continuous(float dt) {
             if (y != 0) { d->volume -= y * 0.9f * dt; if (d->volume < 0) d->volume = 0; if (d->volume > 1) d->volume = 1; }
         } else {
             if (fabsf(x) >= fabsf(y)) { d->jog = x; }
-            else { d->jog = 0; ftarget = -reach_scale(k * 2 + 1, y); }
+            else { d->jog = 0; ftarget = -reach_scale(g_single_stick ? 1 : k * 2 + 1, y); }
             if (ftarget == 0) ftarget = g_midi_fx[k];          /* a MIDI FX knob, when the stick rests */
         }
         /* the two effects are independent: a locked one holds (everywhere), the
@@ -832,6 +895,7 @@ static void played_update(float dt) {
 
 static int run_test(void) {
     SDL_Init(0);
+    stick_config();
     { int w = 720, h = 720; env_res(&w, &h); screen_pick(w, h); }
     setup_paths(NULL);
     engine_open(envi("OD2_RATE", 44100), 512, 1);
@@ -984,6 +1048,8 @@ int main(int argc, char **argv) {
     setup_paths(arg_music);
     od2_log("paths: music %s, data %s", g_music, g_data);
     pad_config();
+    stick_config();
+    od2_log("stick: %s%s", g_single_stick ? "single" : "dual", g_stick_disabled ? " (disabled)" : "");
     int audio_ok = engine_open(envi("OD2_RATE", 44100), envi("OD2_BLOCK", 512), 0) == 0;
     if (!audio_ok) g_eng.rate = 44100;
     load_settings();
