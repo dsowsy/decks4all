@@ -297,6 +297,7 @@ unsigned input_revision(void) { return g_input_revision; }
 void mapping_defaults(void) {
     input_reset();
     memset(g_midi_map, 0, sizeof g_midi_map);
+    mapping_midi_learn(-1);
 }
 
 int input_legacy_button(SDL_Keycode key) {
@@ -1020,6 +1021,7 @@ int mapping_midi_commit(void) {
             g_midi_map[a] = (MidiBind){0};
     g_midi_map[g_learn] = m;
     mapping_midi_learn(-1);
+    g_input_revision++;
     return 1;
 }
 

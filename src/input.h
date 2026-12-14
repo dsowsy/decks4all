@@ -19,6 +19,8 @@ enum {
     IA_FX_LOCK_UP, IA_FX_LOCK_DOWN, IA_BACKSPIN, IA_COUNT
 };
 
+/* Without a keyboard override for an action, legacy keys follow the current
+ * pad slots. Assigning or clearing that action on the keyboard opts it out. */
 int input_lookup(InputContext ctx, int layer, int keyboard, int code);
 /* The first effective binding. Layer and code may be NULL. */
 int input_binding(InputContext ctx, int action, int keyboard, int *layer, int *code);
