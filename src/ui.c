@@ -1385,6 +1385,7 @@ static double deck_view_speed(const Deck *d) {
 
 /* ---- deck pieces --------------------------------------------------------- */
 
+static const char *code_label(int keyboard, int code);
 static void draw_header(const Deck *d, int y0) {
     const Track *t = d->track;
     Col dc = DECKC[d->id];
@@ -1398,8 +1399,14 @@ static void draw_header(const Deck *d, int y0) {
 
     char b[64];
     if (!t) {
-        text(F_SEMI, cp ? 20 : 24, tx, y0 + (cp ? 4 : 8), FAINT, "No track");
-        text(F_SEMI, cp ? 15 : 17, tx, y0 + (cp ? 30 : 38), FAINT, "START to browse");
+        int l = LAYER_PLAIN, c;
+        const char *key = "START";
+        if (input_binding(IC_DECK, ACT_BROWSER, g_ui.kb_hints, &l, &c) &&
+            (g_access_readable || c != (g_ui.kb_hints ? SDLK_RETURN : B_START)))
+            key = code_label(g_ui.kb_hints, c);
+        snprintf(b, sizeof b, "%s%s to browse", LAYER_PREFIX[l], key);
+        text(F_SEMI, nav_size(cp ? 20 : 24), tx, y0 + (cp ? 4 : 8), nav_fg(FAINT), "No track");
+        text(F_SEMI, nav_size(cp ? 15 : 17), tx, y0 + (cp ? 30 : 38), nav_fg(FAINT), b);
         return;
     }
     if (cp) {                                   /* title, then "artist" after it in the dim colour */
@@ -1839,12 +1846,32 @@ static const char *btn_label(int b) { return g_ui.kb_hints ? KB_KEY[b] : BNAME[b
 static int slot_code(int b) { return g_ui.kb_hints ? KB_CODE[b] : b; }
 static const char *code_label(int keyboard, int code) {
     if (keyboard) for (int b = 0; b < B_COUNT; b++) if (KB_CODE[b] == code) return KB_KEY[b];
-    return input_label(keyboard, code);
+    if (!keyboard) return input_label(0, code);
+    /* SDL_GetKeyName may reuse a small buffer for printable keys. Preserve
+     * each result when a hint formats several names in one expression. */
+    static char labels[16][64];
+    static unsigned at;
+    char *label = labels[at++ % (sizeof labels / sizeof labels[0])];
+    snprintf(label, sizeof labels[0], "%s", input_label(1, code));
+    return label;
 }
 static const char *action_label(int context, int action, int b) {
     int l, c;
-    if (!input_binding(context, action, g_ui.kb_hints, &l, &c)) return "--";
+    if (!input_binding(context, action, g_ui.kb_hints, &l, &c)) {
+        /* In hold mode SELECT's standalone release is a separate gesture. */
+        if (g_single_stick && g_access_layer_mode == ACCESS_LAYER_HOLD && (action == IA_FOCUS || action == IA_SCRUB) &&
+            input_binding(context, IA_SELECT_LAYER, g_ui.kb_hints, &l, &c)) return code_label(g_ui.kb_hints, c);
+        return "--";
+    }
     return b >= 0 && c == slot_code(b) ? btn_label(b) : code_label(g_ui.kb_hints, c);
+}
+static const char *hint_slot_label(int context, int layer, int b, char *out, size_t n) {
+    int l, c;
+    if (!input_binding(context, IA_UI(layer, b), g_ui.kb_hints, &l, &c)) return "--";
+    const char *key = code_label(g_ui.kb_hints, c);
+    if (l == layer || l == LAYER_PLAIN) return key;
+    snprintf(out, n, "%s%s", LAYER_PREFIX[l], key);
+    return out;
 }
 static int slot_unchanged(int context, int layer, int b) {
     return input_lookup(context, layer, g_ui.kb_hints, slot_code(b)) == IA_UI(layer, b);
@@ -1897,7 +1924,7 @@ static void hint_expand(const char *t, char *o, size_t n, int context, int layer
             } else if (!strncmp(t, "@SORTUP", 7)) { w = action_label(context, IA_UI(LAYER_SELECT, B_UP), B_UP); tl = 7; }
             else if (!strncmp(t, "@SORTDOWN", 9)) { w = action_label(context, IA_UI(LAYER_SELECT, B_DOWN), B_DOWN); tl = 9; }
             else for (size_t q = 0; q < sizeof TOK / sizeof TOK[0]; q++)
-                if (!strncmp(t, TOK[q].tok, strlen(TOK[q].tok))) { w = action_label(context, IA_UI(layer, TOK[q].b), TOK[q].b); tl = strlen(TOK[q].tok); break; }
+                if (!strncmp(t, TOK[q].tok, strlen(TOK[q].tok))) { w = hint_slot_label(context, layer, TOK[q].b, label, sizeof label); tl = strlen(TOK[q].tok); break; }
             if (w) { while (*w && k + 1 < n) o[k++] = *w++; t += tl; continue; }
         }
         o[k++] = *t++;
@@ -1920,6 +1947,10 @@ static const struct { int a1, a2; const char *pair, *n1, *n2; } HINT_GLOB[] = {
     { ACT_XF_CENTRE, 0, NULL, "centre", NULL },
     { ACT_ZOOM_IN, ACT_ZOOM_OUT, "zoom", "zoom +", "zoom -" },
     { ACT_QUANTIZE, 0, NULL, "quantize", NULL },
+    { IA_JOG_LEFT, IA_JOG_RIGHT, "jog", "jog left", "jog right" },
+    { IA_TEMPO_DOWN, IA_TEMPO_UP, "tempo", "tempo -", "tempo +" },
+    { IA_VOL_DOWN, IA_VOL_UP, "volume", "volume -", "volume +" },
+    { IA_FX_DOWN, IA_FX_UP, "FX", "FX down", "FX up" },
 };
 
 static int btn_for(int layer, int act) {           /* first input with this action, -1 none */
@@ -2088,7 +2119,7 @@ static void draw_hints(int y0) {
     hint_background(y0);
     /* The two lines only change with the screen, the SELECT layer, the input
      * device or the mapping: build and measure them only then. */
-    int context = hint_context(), layer = g_active_layer;
+    int context = hint_context(), layer = g_ui.select_held ? LAYER_SELECT : g_ui.start_held ? LAYER_START : g_active_layer;
     uint32_t key = 2166136261u;
     uint32_t parts[] = { (uint32_t)context, (uint32_t)layer, (uint32_t)g_ui.kb_hints, (uint32_t)SCREEN_W,
                          input_revision(), (uint32_t)g_single_stick, (uint32_t)g_access_layer_mode };
@@ -2140,6 +2171,13 @@ static void draw_hints(int y0) {
     if (t1) {
         int hint_layer = context == IC_EDITOR && layer == LAYER_SELECT ? layer : LAYER_PLAIN;
         hint_expand(t1, l1, sizeof l1, context, hint_layer); hint_expand(t2, l2, sizeof l2, context, hint_layer);
+        if (context == IC_EDITOR && layer == LAYER_PLAIN) {
+            const char *back = action_label(context, IA_SEEK_BACK, -1), *fwd = action_label(context, IA_SEEK_FWD, -1);
+            if (strcmp(back, "--") || strcmp(fwd, "--")) {
+                char it[80]; snprintf(it, sizeof it, "%s/%s seek", back, fwd);
+                hcat(l2, sizeof l2, "   ", it);
+            }
+        }
     }
     cfs = text_w(F_SEMI, 15, l1) > SCREEN_W - 8 || text_w(F_SEMI, 15, l2) > SCREEN_W - 8 ? 13 : 15;
     cw[0] = text_w(F_SEMI, cfs, l1); cw[1] = text_w(F_SEMI, cfs, l2);
@@ -2530,6 +2568,11 @@ static const char *map_action_name(InputContext ctx, int a) {
     return ctx == IC_DECK && a > 0 && a < NACT ? action_name(a) : input_action_name(ctx, a);
 }
 
+static int map_safe_mode(void) {
+    const char *safe = getenv("OD2_SAFE_BINDINGS");
+    return safe && !strcmp(safe, "1");
+}
+
 void ui_mapping_cancel_capture(void) {
     if (g_map_ui.stage != MAP_LIST && g_map_ui.device == MAP_MIDI) mapping_midi_learn(-1);
     g_map_ui.stage = MAP_LIST;
@@ -2557,8 +2600,8 @@ static void map_binding_text(InputContext ctx, int a, int device, int defaults, 
     } else if (defaults ? input_default_binding(ctx, a, keyboard, &l, &c) : input_binding(ctx, a, keyboard, &l, &c)) {
         map_label(l, keyboard, c, out, n);
     } else if (g_single_stick && g_access_layer_mode == ACCESS_LAYER_HOLD && (a == IA_FOCUS || a == IA_SCRUB) &&
-               (defaults ? input_default_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c) :
-                           input_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c))) {
+               (defaults ? input_default_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c)
+                         : input_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c))) {
         snprintf(out, n, "%s alone", code_label(keyboard, c));
     } else snprintf(out, n, "--");
 }
@@ -2576,7 +2619,7 @@ static void map_review_code(int code) {
     g_map_ui.stage = MAP_REVIEW;
     int prev = input_lookup(g_map_ui.ctx, g_map_ui.layer, g_map_ui.device == MAP_KEY, code);
     if (prev && prev != g_map_ui.action)
-        snprintf(g_map_ui.message, sizeof g_map_ui.message, "Replaces: %s", map_action_name(g_map_ui.ctx, prev));
+        snprintf(g_map_ui.message, sizeof g_map_ui.message, "Overrides: %s", map_action_name(g_map_ui.ctx, prev));
 }
 
 int ui_mapping_capture(int keyboard, int code) {
@@ -2621,7 +2664,8 @@ static void map_finish(void) {
     if (ok > 0) {
         mapping_save();
         ui_mapping_cancel_capture();
-        ui_toast("%s", msg[0] ? msg : "Mapping saved");
+        if (map_safe_mode()) ui_toast("Safe bindings: change is temporary");
+        else ui_toast("%s", msg[0] ? msg : "Mapping saved");
     } else {
         snprintf(g_map_ui.message, sizeof g_map_ui.message, "%s", msg[0] ? msg : "This edit cannot be applied");
     }
@@ -2629,7 +2673,17 @@ static void map_finish(void) {
 
 static void map_sync_midi(void) {
     MidiBind midi;
-    if (g_map_ui.stage == MAP_CAPTURE && g_map_ui.device == MAP_MIDI && mapping_midi_pending(&midi)) g_map_ui.stage = MAP_REVIEW;
+    if (g_map_ui.stage != MAP_CAPTURE || g_map_ui.device != MAP_MIDI || !mapping_midi_pending(&midi)) return;
+    g_map_ui.stage = MAP_REVIEW;
+    for (int a = 1; a < NACT; a++) {
+        const MidiBind *old = &g_midi_map[a];
+        if (a == g_map_ui.action || old->type != midi.type || old->ch != midi.ch || old->num != midi.num) continue;
+        if (g_map_ui.message[0]) {
+            snprintf(g_map_ui.message, sizeof g_map_ui.message, "Replaces multiple MIDI bindings");
+            break;
+        }
+        snprintf(g_map_ui.message, sizeof g_map_ui.message, "Replaces: %s", action_name(a));
+    }
 }
 
 void ui_mapping_press(int b) {
@@ -2808,7 +2862,8 @@ static void draw_mapping(void) {
         text_fit(F_SEMI, fs, mx, ty, SCREEN_W - mx - 12, fg, label);
     }
     scrollbar(top, rows, row_h, n, g_ui.sub_scroll);
-    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   Saved to data/mapping.conf", g_ui.sub_sel + 1, n);
+    snprintf(b, sizeof b, "%d / %d   \xC2\xB7   %s", g_ui.sub_sel + 1, n,
+             map_safe_mode() ? "Safe bindings: changes are temporary" : "Saved to data/mapping.conf");
     text_c(F_SEMI, big ? 18 : 15, SCREEN_W / 2, bottom + 2, muted, b);
     draw_hints(hint_y);
     if (ui_mapping_capturing()) {
