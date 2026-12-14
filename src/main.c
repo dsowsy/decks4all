@@ -411,8 +411,9 @@ static void backspin(int k) {
 }
 
 static void select_gestures(void) {
+    if (g_stick_neutral_required) return;
     for (int k = 0; k < 2; k++) {
-        if (g_single_stick && (k != g_stick_focus || g_stick_neutral_required)) continue;
+        if (g_single_stick && k != g_stick_focus) continue;
         int ax = g_single_stick ? 0 : k * 2;
         float x = axis(ax), y = axis(ax + 1);
         if (fabsf(y) > fabsf(x) && fabsf(y) >= 0.25f) {     /* each direction locks on its own */
@@ -464,6 +465,7 @@ static void input_context_change(InputContext before) {
 static void cancel_inputs(void) {
     clear_inputs();
     memset(g_inputs, 0, sizeof g_inputs);
+    ui_mapping_cancel_capture();
 }
 
 static void layer_update(void) {
@@ -543,7 +545,12 @@ static void input_event(int keyboard, int code, int down) {
             for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
                 if (g_inputs[i].used && g_inputs[i].semantic_btn == old.semantic_btn) g_held[old.semantic_btn] = 1;
         }
-        if (old.action > 0 && old.action < NACT && ctx == IC_DECK) mapping_action_release(old.action);
+        if (old.action > 0 && old.action < NACT && ctx == IC_DECK) {
+            int still_held = 0;
+            for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+                still_held |= g_inputs[i].used && g_inputs[i].action == old.action;
+            if (!still_held) mapping_action_release(old.action);
+        }
         if (old.layer_key == LAYER_SELECT && !g_access_layer_mode) {
             if (g_select_alone && g_select_screen == stick_screen() && stick_centered()) {
                 if (ctx == IC_DECK) focus_switch();
@@ -609,7 +616,11 @@ static void input_event(int keyboard, int code, int down) {
         g_held[n] = 1; g_down_at[n] = g_repeat_at[n] = p->at;
     }
     p->action = a;
-    perform_input(ctx, a);
+    int cue_already_held = 0;
+    if (ctx == IC_DECK && (a == ACT_A_CUE || a == ACT_B_CUE))
+        for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++)
+            cue_already_held |= &g_inputs[i] != p && g_inputs[i].used && g_inputs[i].action == a;
+    if (!cue_already_held) perform_input(ctx, a);
     input_context_change(ctx);
 }
 
@@ -938,10 +949,11 @@ static void run_cmd(const char *c) {
     else if (IS("state")) od2_log("state: A play %d keylock %d hpf %d sync %d loop %d | B play %d keylock %d sync %d | xfade %.2f zoom %g quant %d | browser %d",
                                   g_eng.deck[0].playing, g_eng.deck[0].keylock, g_eng.deck[0].hpf_lock, g_eng.deck[0].sync, g_eng.deck[0].loop_on,
                                   g_eng.deck[1].playing, g_eng.deck[1].keylock, g_eng.deck[1].sync, g_eng.xfade, g_ui.zoom, g_eng.quantize, g_ui.browser);
-    else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d",
+    else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d tracks %d/%d",
                                       input_context(), g_active_layer, 'A' + g_stick_focus, g_fine_scrub ? "fine" : "coarse",
                                       g_eng.deck[0].jog, g_eng.deck[1].jog, g_eng.deck[0].tempo, g_eng.deck[1].tempo,
-                                      g_eng.deck[0].volume, g_eng.deck[1].volume, g_ui.sel);
+                                      g_eng.deck[0].volume, g_eng.deck[1].volume, g_ui.sel,
+                                      !!g_eng.deck[0].track, !!g_eng.deck[1].track);
     else if (IS("range")) { g_set.range_pct = (int)v; for (int k = 0; k < 2; k++) g_eng.deck[k].range = v / 100.0; }
     else if (IS("skin")) { ui_legacy_skin((int)v, &g_set.skin, &g_set.palette); ui_apply_look(); }   /* 1.1 numbers */
     else if (IS("look")) { g_set.skin = (int)v; ui_apply_look(); }

@@ -22,7 +22,7 @@ VERSION = 1.2
 SRC = src/main.c src/engine.c src/track.c src/analysis.c src/library.c src/ui.c \
       src/settings.c src/fx.c src/editor.c src/mapping.c src/fonts.c src/third.c src/plat.c src/key.c \
       src/stems.c
-HDR = src/od2.h src/plat.h
+HDR = src/od2.h src/plat.h src/input.h src/access_ui.h
 
 CFLAGS  ?= -O2
 CFLAGS  += -fno-math-errno -std=gnu11 -Wall -Wno-misleading-indentation -Wno-unused-function
@@ -49,7 +49,7 @@ endif
 MUSIC   ?= $(HOME)/Music
 NAME    = decks4all-$(VERSION)
 
-.PHONY: host drawcount aarch64 port linux windows macos source dist test clean fetch-sdl-windows print-src sd
+.PHONY: host drawcount aarch64 port linux windows macos source dist test test-input clean fetch-sdl-windows print-src sd
 
 print-src:                     # used by platform/macos/build_macos.sh
 	@echo $(SRC)
@@ -81,6 +81,9 @@ build/decks4all.drawcount: $(SRC) $(HDR) test/drawcount.h
 test: build/decks4all.host
 	OD2_TEST=1 OD2_MUSIC="$(MUSIC)" OD2_DATA=build/testdata OD2_WAIT_LIBRARY=1 OD2_SECONDS=8 \
 	  OD2_SCRIPT="0:browser=1,1:shot=build/browser.png" SDL_VIDEODRIVER=dummy ./build/decks4all.host
+
+test-input: build/decks4all.host
+	python3 test/input_workflows.py $<
 
 # ---- handheld (PortMaster) ---------------------------------------------------------
 # aarch64-linux-gnu-gcc when installed, else zig cc (glibc 2.29: runs on
