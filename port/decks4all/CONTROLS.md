@@ -38,8 +38,11 @@ top, A right), then try Grid Editor and the menu Quit. For a hardware test,
 also check stick travel and click, audio with key lock on both decks, and
 DSP/FPS and memory with stem tracks. Try USB input if you use it.
 `roms/ports/decks4all/log.txt` records the detected device, panel, pad mode,
-audio driver and periodic memory use. PortMaster platform support is not
-confirmation that this app build has passed those physical checks.
+audio driver and periodic memory use. With no overrides, the RG40XX V
+KNULLI launcher should report `input: sticks=single pad=gc`; this shows the
+profile selected, not that SDL recognized every physical input. PortMaster
+platform support is not confirmation that this app build has passed those
+physical checks.
 
 ## Getting started
 Opens on BROWSE, in the folder you browsed last (at first: the music
@@ -519,8 +522,9 @@ app, close it and move `mapping.conf` aside; the next launch uses defaults.
 
 **Physical buttons feel swapped even with default bindings?** Device
 calibration is separate from remapping actions. Check the pad mode in
-`log.txt`. In `pad.conf`, `OD2_PAD=gc` forces SDL GameController mode;
-`OD2_PAD=native` selects raw joystick input. For native calibration,
+`log.txt`. In `pad.conf`, `OD2_PAD=gc` selects SDL GameController mode (the
+RG40XX V KNULLI profile's default); `OD2_PAD=native` selects raw joystick
+input. For native calibration,
 set `OD2_PAD_DEBUG=1`, press the buttons and use the raw indices shown on
 screen to adjust the corresponding `OD2_BTN_*` lines. Remove the debug
 setting when done. Neither pad mode selects the stick layout.

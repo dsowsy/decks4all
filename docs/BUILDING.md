@@ -34,8 +34,10 @@ dist/decks4all-1.2-PortMaster.zip` to check archive integrity and inspect
 the archive for the launcher, `decks4all/decks4all.aarch64`, `pad.conf`
 and `CONTROLS.md`. Use `readelf -h -d -V build/decks4all.aarch64` to check
 the ELF architecture, dependencies and symbol versions against the target
-firmware. These checks do not replace launching and testing the port on
-the device.
+firmware. For reference, [PortMaster's RG40XX V KNULLI fixture](https://github.com/PortsMaster/PortMaster-GUI/blob/3269b85e59f31cda7ad595c2ec3ba373b411a221/tools/test_suite/data/device_info.json#L584-L610)
+records `rg40xx-v`, `aarch64`, 640×480 and glibc 2.38; confirm the
+runtime available on the specific firmware build being tested. These
+checks do not replace launching and testing the port on the device.
 
 ## Linux desktop (x86_64)
 
