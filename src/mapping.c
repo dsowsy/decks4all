@@ -205,6 +205,7 @@ static const MenuAction *const MENU[IC_COUNT] = {
 typedef struct { int layer, code; } KeyBinding;  /* code 0 = inherit; -1 = explicitly clear */
 static KeyBinding g_key[IC_COUNT][IA_COUNT];
 static int g_menu_pad[IC_COUNT][NLAYERS][B_COUNT];
+enum { AXIS_DEADZONE = 3 };
 static const char *AXIS_NAMES[] = { "swap", "invert_x", "invert_y", "deadzone", "enabled" };
 static int g_axis[] = { -1, -1, -1, -1, -1 };         /* unset: inherit pad.conf / environment */
 #define AXIS_COUNT ((int)(sizeof g_axis / sizeof *g_axis))
@@ -804,6 +805,14 @@ int input_axis_option(const char *name, int fallback) {
     return i >= 0 && g_axis[i] >= 0 ? g_axis[i] : fallback;
 }
 
+int input_axis_set(const char *name, int value) {
+    int i = name ? name_index(name, AXIS_NAMES, AXIS_COUNT) : -1;
+    if (i < 0 || g_safe_bindings || value < 0 || value > (i == AXIS_DEADZONE ? 95 : 1)) return 0;
+    g_axis[i] = value;
+    g_input_revision++;
+    return 1;
+}
+
 static int parse_int(const char *text, int *out) {
     char *end;
     errno = 0;
@@ -925,7 +934,7 @@ void mapping_load(const char *data_dir) {
         } else if (!strcmp(w1, "axis") && sscanf(line, " %*s %15s %31s", w2, w3) == 2) {
             int i = name_index(w2, AXIS_NAMES, AXIS_COUNT), value;
             if (i >= 0 && parse_int(w3, &value) && value >= 0 &&
-                value <= (!strcmp(w2, "deadzone") ? 99 : 1)) g_axis[i] = value;
+                value <= (i == AXIS_DEADZONE ? 95 : 1)) g_axis[i] = value;
         } else if ((!strcmp(w1, "bind") || !strcmp(w1, "key")) &&
                    sscanf(line, " %*s %15s %15s %31s %31s", w2, w3, w4, w5) == 4) {
             int c = name_index(w2, CONTEXTS, IC_COUNT), l = name_index(w3, LAYERS, NLAYERS);

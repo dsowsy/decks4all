@@ -5,7 +5,7 @@
 enum { ACCESS_REPEAT_NORMAL, ACCESS_REPEAT_SLOW, ACCESS_REPEAT_OFF };
 enum { ACCESS_LAYER_HOLD, ACCESS_LAYER_ONESHOT, ACCESS_LAYER_LATCHED };
 /* Layout rows appended after NLAYOUTROWS. */
-enum { ACCESS_LAYOUT_ROWS = 4 };
+enum { ACCESS_LAYOUT_ROWS = 9 };
 extern int g_access_readable, g_access_toast_ms, g_access_repeat, g_access_layer_mode;
 
 /* Runtime input state supplied by main.c. */

@@ -10,6 +10,7 @@
  * default, so old and new versions can share one file. */
 #include "od2.h"
 #include "access_ui.h"
+#include "input.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -398,6 +399,12 @@ static const char *LAYOUT_NAMES[NLAYOUTROWS] = {
 };
 static const char *ACCESS_NAMES[ACCESS_LAYOUT_ROWS] = {
     "Larger, high-contrast text", "Notification duration", "Navigation repeat", "Layer activation",
+    "Analog stick movement", "Swap stick axes", "Invert stick X", "Invert stick Y", "Stick deadzone",
+};
+static const struct { const char *key, *env; int fallback; } AXIS_ROWS[] = {
+    { "enabled", "OD2_STICK_DISABLED", 1 }, { "swap", "OD2_STICK_SWAP_AXES", 0 },
+    { "invert_x", "OD2_INVERT_LX", 0 }, { "invert_y", "OD2_INVERT_LY", 0 },
+    { "deadzone", "OD2_DEADZONE", 14 },
 };
 const char *layout_row_name(int i) {
     if (i < 0 || i >= NLAYOUTROWS + ACCESS_LAYOUT_ROWS) return "";
@@ -410,7 +417,16 @@ void layout_row_value(int i, char *b, size_t n) {
         case 1: snprintf(b, n, "%.1f s", g_access_toast_ms / 1000.0); break;
         case 2: snprintf(b, n, "%s", g_access_repeat == ACCESS_REPEAT_OFF ? "OFF" : g_access_repeat == ACCESS_REPEAT_SLOW ? "SLOW" : "NORMAL"); break;
         case 3: snprintf(b, n, "%s", g_access_layer_mode == ACCESS_LAYER_LATCHED ? "LATCHED" : g_access_layer_mode == ACCESS_LAYER_ONESHOT ? "ONE-SHOT" : "HOLD"); break;
-        default: b[0] = 0; break;
+        default: {
+            int j = i - NLAYOUTROWS - 4;
+            if (j < 0 || j >= N(AXIS_ROWS)) { b[0] = 0; break; }
+            const char *override = getenv(AXIS_ROWS[j].env);
+            int v = input_axis_option(AXIS_ROWS[j].key, AXIS_ROWS[j].fallback);
+            if (override && *override) snprintf(b, n, "SET IN LAUNCHER");
+            else if (j == 4) snprintf(b, n, "%d%%", v);
+            else snprintf(b, n, "%s", v ? "ON" : "OFF");
+            break;
+        }
         }
         return;
     }
@@ -424,6 +440,15 @@ void layout_row_change(int i, int dir) {
         case 1: g_access_toast_ms = step(TOAST_V, N(TOAST_V), g_access_toast_ms, dir); break;
         case 2: g_access_repeat = clampi(g_access_repeat + dir, ACCESS_REPEAT_NORMAL, ACCESS_REPEAT_OFF); break;
         case 3: g_access_layer_mode = clampi(g_access_layer_mode + dir, ACCESS_LAYER_HOLD, ACCESS_LAYER_LATCHED); break;
+        default: {
+            int j = i - NLAYOUTROWS - 4;
+            if (j < 0 || j >= N(AXIS_ROWS)) break;
+            const char *override = getenv(AXIS_ROWS[j].env);
+            if (override && *override) break;
+            int v = input_axis_option(AXIS_ROWS[j].key, AXIS_ROWS[j].fallback);
+            if (input_axis_set(AXIS_ROWS[j].key, j == 4 ? clampi(v + dir, 0, 95) : !v)) mapping_save();
+            break;
+        }
         }
         return;
     }

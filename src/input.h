@@ -37,6 +37,7 @@ void input_reset(void);
 const char *input_label(int keyboard, int code);
 /* An optional mapping.conf axis setting; otherwise return the caller's default. */
 int input_axis_option(const char *name, int fallback);
+int input_axis_set(const char *name, int value);
 /* Deferred standalone action behind the default Deck START layer key. */
 int input_start_tap(int keyboard, int code);
 

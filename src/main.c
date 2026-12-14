@@ -78,6 +78,7 @@ static int g_pad_native;                   /* raw joystick indices (ROCKNIX map 
 int g_single_stick, g_stick_focus, g_fine_scrub; /* read by UI */
 static int g_stick_disabled, g_stick_swap;
 static float g_deadzone = 0.14f;
+static unsigned g_axis_revision;
 static int g_select_alone, g_select_screen, g_stick_neutral_required;
 int g_active_layer;
 static int g_test_clock;
@@ -86,9 +87,12 @@ static Uint32 input_ticks(void) { return g_test_clock ? g_test_ms : SDL_GetTicks
 
 static void stick_config(void) {
     g_single_stick = !strcmp(envs("OD2_STICK_LAYOUT", "dual"), "single");
-    g_stick_disabled = envi("OD2_STICK_DISABLED", 0);
-    g_stick_swap = envi("OD2_STICK_SWAP_AXES", 0);
-    g_deadzone = fmaxf(0.f, fminf(0.95f, envf("OD2_DEADZONE", 0.14f)));
+    g_stick_disabled = envi("OD2_STICK_DISABLED", !input_axis_option("enabled", 1));
+    g_stick_swap = envi("OD2_STICK_SWAP_AXES", input_axis_option("swap", 0));
+    g_inv[0] = envi("OD2_INVERT_LX", input_axis_option("invert_x", 0)) ? -1 : 1;
+    g_inv[1] = envi("OD2_INVERT_LY", input_axis_option("invert_y", 0)) ? -1 : 1;
+    g_deadzone = fmaxf(0.f, fminf(0.95f, envf("OD2_DEADZONE", input_axis_option("deadzone", 14) / 100.f)));
+    g_axis_revision = input_revision();
 }
 static int pad_native(void) {
     const char *p = getenv("OD2_PAD");
@@ -123,7 +127,7 @@ static float axis(int a) {
     float v;
     if (g_stick_disabled || (g_single_stick && a >= 2)) return 0;
     if (g_stick_swap) a ^= 1;
-    if (g_fake_on) return g_fake_axis[a];
+    if (g_fake_on) return a < 2 ? g_fake_axis[a] * g_inv[a] : g_fake_axis[a];
     if (g_gc) {
         static const SDL_GameControllerAxis ax[4] = { SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                       SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY };
@@ -436,6 +440,8 @@ typedef struct {
 static HeldInput g_inputs[64];
 static int g_layer_latched, g_start_used;
 static float g_digital_fx[2];
+static float g_jog_pulse[2];
+static Uint32 g_jog_until[2];
 
 static InputContext input_context(void) {
     static const InputContext menus[] = { IC_SETTINGS, IC_MAPPING, IC_AUDIO, IC_CREDITS, IC_GAIN, IC_STEMS, IC_LAYOUT };
@@ -451,6 +457,7 @@ static void clear_inputs(void) {
         p->semantic_btn = -1;
     }
     memset(g_held, 0, sizeof g_held);
+    g_jog_pulse[0] = g_jog_pulse[1] = 0;
     g_active_layer = g_layer_latched = g_select_alone = 0;
     g_stick_neutral_required = 1;
 }
@@ -491,6 +498,10 @@ static void perform_input(InputContext ctx, int a) {
         if (!stick_centered()) g_stick_neutral_required = 1;
         return;
     case IA_QUIT: if (g_ui.settings) { mapping_save(); settings_save(); } g_quit = 1; return;
+    case IA_JOG_LEFT: case IA_JOG_RIGHT:
+        g_jog_pulse[g_stick_focus] = a == IA_JOG_LEFT ? -.45f : .45f;
+        g_jog_until[g_stick_focus] = input_ticks() + 80;
+        return;
     case IA_TEMPO_DOWN: case IA_TEMPO_UP: deck_tempo_nudge(d, a == IA_TEMPO_UP ? .001 : -.001); return;
     case IA_VOL_DOWN: case IA_VOL_UP: d->volume = fmaxf(0, fminf(1, d->volume + (a == IA_VOL_UP ? .05f : -.05f))); return;
     case IA_FX_DOWN: case IA_FX_UP:
@@ -526,6 +537,14 @@ static void input_event(int keyboard, int code, int down) {
     int held_select = 0, held_start = 0, other = 0, key = emergency_key(keyboard, code);
     InputContext ctx = input_context();
     g_last_input = now_seconds();
+    if (down) g_ui.kb_hints = keyboard;
+    if (keyboard && code == SDLK_ESCAPE) {
+        if (down) {
+            if (ctx == IC_MAPPING && ui_mapping_capturing()) ui_mapping_cancel_capture();
+            else perform_input(ctx, IA_QUIT);
+        }
+        return;
+    }
     for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
         HeldInput *q = &g_inputs[i];
         if (!q->used) { if (!free_slot) free_slot = q; continue; }
@@ -575,6 +594,10 @@ static void input_event(int keyboard, int code, int down) {
         return;
     }
     if (ctx == IC_MAPPING && ui_mapping_capture(keyboard, code)) return;
+    if (ctx == IC_MAPPING && keyboard && ui_mapping_capturing() && code == SDLK_RETURN) {
+        ui_mapping_press(B_A);
+        return;
+    }
     int b = code;
     if (!keyboard && g_single_stick && b == B_L3 && ctx == IC_DECK && g_stick_focus) b = B_R3;
     int a = input_lookup(ctx, g_active_layer, keyboard, b);
@@ -596,7 +619,8 @@ static void input_event(int keyboard, int code, int down) {
             } else {
                 g_start_used = 1;
                 g_select_screen = stick_screen();
-                g_select_alone = g_single_stick && !other && (ctx == IC_DECK || ctx == IC_EDITOR) && stick_centered();
+                g_select_alone = g_single_stick && !other && (ctx == IC_DECK || ctx == IC_EDITOR) &&
+                                 stick_centered() && !input_binding(ctx, ctx == IC_DECK ? IA_FOCUS : IA_SCRUB, keyboard, NULL, NULL);
                 if (ctx == IC_DECK) select_gestures();
             }
         }
@@ -641,6 +665,7 @@ static float reach_scale(int a, float v) {
 /* continuous controls, every frame */
 static void continuous(float dt) {
     Uint32 now = input_ticks();
+    if (g_axis_revision != input_revision()) stick_config();
     float st[4] = { axis(0), axis(1), axis(2), axis(3) };
     if (st[0] != 0 || st[1] != 0 || st[2] != 0 || st[3] != 0) g_last_input = now_seconds();
     if (g_single_stick) {
@@ -688,6 +713,8 @@ static void continuous(float dt) {
             else { d->jog = 0; ftarget = -reach_scale(g_single_stick ? 1 : k * 2 + 1, y); }
             if (ftarget == 0) ftarget = g_digital_fx[k] != 0 ? g_digital_fx[k] : g_midi_fx[k];
         }
+        if (!stick_screen() && g_jog_pulse[k] && !SDL_TICKS_PASSED(now, g_jog_until[k]))
+            d->jog = g_jog_pulse[k];
         if (!stick_screen()) for (size_t i = 0; i < sizeof g_inputs / sizeof *g_inputs; i++) {
             HeldInput *p = &g_inputs[i];
             if (!p->used || p->deck != k) continue;
@@ -949,11 +976,11 @@ static void run_cmd(const char *c) {
     else if (IS("state")) od2_log("state: A play %d keylock %d hpf %d sync %d loop %d | B play %d keylock %d sync %d | xfade %.2f zoom %g quant %d | browser %d",
                                   g_eng.deck[0].playing, g_eng.deck[0].keylock, g_eng.deck[0].hpf_lock, g_eng.deck[0].sync, g_eng.deck[0].loop_on,
                                   g_eng.deck[1].playing, g_eng.deck[1].keylock, g_eng.deck[1].sync, g_eng.xfade, g_ui.zoom, g_eng.quantize, g_ui.browser);
-    else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d tracks %d/%d",
+    else if (IS("inputstate")) od2_log("input: context %d layer %d focus %c scrub %s jog %.2f/%.2f tempo %.4f/%.4f volume %.3f/%.3f select %d tracks %d/%d quit %d",
                                       input_context(), g_active_layer, 'A' + g_stick_focus, g_fine_scrub ? "fine" : "coarse",
                                       g_eng.deck[0].jog, g_eng.deck[1].jog, g_eng.deck[0].tempo, g_eng.deck[1].tempo,
                                       g_eng.deck[0].volume, g_eng.deck[1].volume, g_ui.sel,
-                                      !!g_eng.deck[0].track, !!g_eng.deck[1].track);
+                                      !!g_eng.deck[0].track, !!g_eng.deck[1].track, g_quit);
     else if (IS("range")) { g_set.range_pct = (int)v; for (int k = 0; k < 2; k++) g_eng.deck[k].range = v / 100.0; }
     else if (IS("skin")) { ui_legacy_skin((int)v, &g_set.skin, &g_set.palette); ui_apply_look(); }   /* 1.1 numbers */
     else if (IS("look")) { g_set.skin = (int)v; ui_apply_look(); }
@@ -1044,7 +1071,6 @@ static void played_update(float dt) {
 static int run_test(void) {
     SDL_Init(0);
     g_test_clock = 1;
-    stick_config();
     { int w = 720, h = 720; env_res(&w, &h); screen_pick(w, h); }
     setup_paths(NULL);
     engine_open(envi("OD2_RATE", 44100), 512, 1);
@@ -1056,6 +1082,7 @@ static int run_test(void) {
     if (getenv("OD2_BACKDROP")) g_set.backdrop = envi("OD2_BACKDROP", 0);
     ui_apply_look();
     mapping_load(g_data);
+    stick_config();
     library_setup();
     library_open(g_music, g_cache, g_eng.rate);
     if (envi("OD2_WAIT_LIBRARY", 0)) while (!atomic_load(&g_lib.done)) SDL_Delay(50);
@@ -1202,12 +1229,12 @@ int main(int argc, char **argv) {
     setup_paths(arg_music);
     od2_log("paths: music %s, data %s", g_music, g_data);
     pad_config();
-    stick_config();
-    od2_log("stick: %s%s", g_single_stick ? "single" : "dual", g_stick_disabled ? " (disabled)" : "");
     int audio_ok = engine_open(envi("OD2_RATE", 44100), envi("OD2_BLOCK", 512), 0) == 0;
     if (!audio_ok) g_eng.rate = 44100;
     load_settings();
     mapping_load(g_data);
+    stick_config();
+    od2_log("stick: %s%s", g_single_stick ? "single" : "dual", g_stick_disabled ? " (disabled)" : "");
     if (audio_ok && (g_set.out_mode != OUT_STEREO || g_set.out_dev[0] || g_set.cue_dev[0])) audio_apply_routing();
     library_setup();
     library_open(g_music, g_cache, g_eng.rate);
@@ -1390,9 +1417,7 @@ int main(int argc, char **argv) {
                 if (e.key.repeat) break;
                 if (e.type == SDL_KEYDOWN) g_ui.kb_hints = 1;  /* hint bar: show keys */
                 SDL_Keycode key = e.key.keysym.sym;
-                if (key == SDLK_ESCAPE && !(input_context() == IC_MAPPING && ui_mapping_capturing())) {
-                    if (e.type == SDL_KEYDOWN) perform_input(input_context(), IA_QUIT);
-                } else if (key == SDLK_F11) {          /* desktop: fullscreen on / off */
+                if (key == SDLK_F11) {                 /* desktop: fullscreen on / off */
                     if (g_desktop && e.type == SDL_KEYDOWN)
                         SDL_SetWindowFullscreen(win, (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
                 } else input_event(1, key, e.type == SDL_KEYDOWN);

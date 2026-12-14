@@ -315,7 +315,9 @@ and MIDI.
 ## Button & MIDI mapping (Settings > Button & MIDI mapping)
 Bindings are per action and per screen: **Decks**, **Browse**,
 **Settings** (including its pages) and **Grid Editor**. Pad and keyboard
-bindings are independent: changing a key does not change the pad binding.
+bindings can be set independently: changing a key does not change the pad
+binding. Until an action's key is explicitly assigned or cleared, it follows
+the current pad layout using the legacy keyboard keys.
 Focus, layer activation, Browse and editor scrub mode can be mapped along
 with other actions. The same input can do different things in different
 screens or layers.
@@ -343,7 +345,7 @@ records are saved alongside the original bindings. Back up the file before
 resetting the profile or opening it with an older version.
 
 ### Playing without simultaneous presses
-The default layer mode is **hold**. Choose **one-shot** to press and
+In **Settings > Layout**, the default layer mode is **hold**. Choose **one-shot** to press and
 release a layer control, then press one action; the layer clears after
 that action. Choose **latched** to leave that layer active for several
 actions until you cancel it. Use the layer indicator to check which
@@ -351,6 +353,15 @@ bindings are active. For a no-chord layout, keep separate bindings for
 entering a layer, switching stick focus and opening Browse. If you repurpose
 a button used by a default shortcut, give that shortcut a new binding if
 you still need it. Keep working navigation, select and back bindings.
+
+For a starting point, back up `data/mapping.conf` and copy
+`examples/chord-free.mapping.conf` to `data/mapping.conf` while the app is closed.
+It replaces the active mapping until you restore your backup. Choose
+**One-shot** in Layout. On Decks, **D-pad Up** switches focus, **Down** arms
+the START layer, **SELECT** arms the SELECT layer, and **START** opens
+Browse. In the editor, **X** switches coarse/fine and **L1/R1** seek by that
+step. This example trades the main deck zoom buttons and some SELECT
+shortcuts for button-only jog, tempo, volume and FX.
 
 For a practice run: load both decks from Browse, switch stick focus with
 its own action, activate the START layer and press a stem control, then
@@ -364,8 +375,16 @@ In the mapping screen, assign digital jog and tempo, volume and FX steps
 for Decks, and coarse/fine seek for Grid Editor. Those extra digital
 actions start unbound in the legacy layout, so assign the ones you need to
 pad buttons or keyboard keys first. Browse and Settings already support
-digital navigation. Axis tuning lets you change stick roles or directions,
-invert an axis, adjust the deadzone for drift, or disable an axis entirely.
+digital navigation. **Settings > Layout** can disable stick movement, swap
+its axes, invert a direction or adjust the deadzone. If you prefer to set
+these at launch, use `OD2_STICK_SWAP_AXES=1` in `pad.conf` to swap
+horizontal/vertical roles, `OD2_INVERT_LX=1` or `OD2_INVERT_LY=1` to flip a
+direction, `OD2_DEADZONE` to tune drift, and `OD2_STICK_DISABLED=1` to play
+without analog input. Disabling analog leaves the stick click available.
+If you also use a desktop build, the equivalent optional lines in
+`mapping.conf` are `axis swap 1`, `axis invert_x 1`, `axis invert_y 1`,
+`axis deadzone 14` (percent), and `axis enabled 0`. The launcher overrides
+take precedence when set.
 
 Use the optional readability controls if small text or fast repeats are
 an obstacle: larger/higher-contrast navigation and hint text, longer

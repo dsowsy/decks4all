@@ -1885,7 +1885,12 @@ static void hint_expand(const char *t, char *o, size_t n, int context, int layer
                     w = label;
                 }
                 tl = 7;
-            } else if (!strncmp(t, "@SCRUB", 6)) { w = action_label(context, IA_SCRUB, B_SELECT); tl = 6; }
+            } else if (!strncmp(t, "@SCRUB", 6)) {
+                int a = IA_SCRUB;
+                if (g_access_layer_mode == ACCESS_LAYER_HOLD && !input_binding(context, a, g_ui.kb_hints, NULL, NULL))
+                    a = IA_SELECT_LAYER;
+                w = action_label(context, a, B_SELECT); tl = 6;
+            }
             else if (!strncmp(t, "@SELECT", 7) || !strncmp(t, "@SEL", 4)) {
                 tl = !strncmp(t, "@SELECT", 7) ? 7 : 4;
                 w = action_label(context, IA_SELECT_LAYER, B_SELECT);
@@ -2551,13 +2556,16 @@ static void map_binding_text(InputContext ctx, int a, int device, int defaults, 
         else midi_bind_text(&g_midi_map[a], out, n);
     } else if (defaults ? input_default_binding(ctx, a, keyboard, &l, &c) : input_binding(ctx, a, keyboard, &l, &c)) {
         map_label(l, keyboard, c, out, n);
+    } else if (g_single_stick && g_access_layer_mode == ACCESS_LAYER_HOLD && (a == IA_FOCUS || a == IA_SCRUB) &&
+               (defaults ? input_default_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c) :
+                           input_binding(ctx, IA_SELECT_LAYER, keyboard, &l, &c))) {
+        snprintf(out, n, "%s alone", code_label(keyboard, c));
     } else snprintf(out, n, "--");
 }
 
 static int map_can_choose_layer(void) {
     return g_map_ui.device != MAP_MIDI && g_map_ui.op == MAP_ASSIGN &&
-           g_map_ui.action != IA_SELECT_LAYER && g_map_ui.action != IA_START_LAYER &&
-           (g_map_ui.ctx == IC_DECK || g_map_ui.ctx == IC_EDITOR || g_map_ui.ctx == IC_BROWSE);
+           g_map_ui.action != IA_SELECT_LAYER && g_map_ui.action != IA_START_LAYER;
 }
 
 static int map_can_choose_slot(void) { return g_map_ui.device == MAP_PAD && g_map_ui.op == MAP_ASSIGN && g_map_ui.ctx == IC_DECK && g_single_stick; }
@@ -2641,7 +2649,7 @@ void ui_mapping_press(int b) {
                 if (!map_can_choose_layer()) g_map_ui.layer = LAYER_PLAIN;
                 if (!map_can_choose_slot()) g_map_ui.slot = 0;
             } else if (next == 1 && map_can_choose_layer()) {
-                int n = g_map_ui.ctx == IC_DECK ? NLAYERS : 2;
+                int n = NLAYERS;
                 g_map_ui.layer = (g_map_ui.layer + n + dir) % n;
             } else if (next == 1 + map_can_choose_layer() && map_can_choose_slot()) {
                 g_map_ui.slot = (g_map_ui.slot + 3 + dir) % 3;
@@ -3139,7 +3147,7 @@ void ui_draw(SDL_Renderer *r) {
         draw_header(&g_eng.deck[1], yo + 34);
         draw_mixer(yo + 34 + HDR_H + 4);
         if (g_hints_on) draw_hints(yo + 34 + HDR_H + 4 + MIX_H + 2);
-        access_status(8, wy + 24, 1, 0);
+        access_status(8, (g_single_stick && g_stick_focus ? yb : wy) + 24, 1, 0);
     }
     text_flush();                                   /* everything above lies over text */
     if (g_ui.toast[0] && SDL_TICKS_PASSED(g_ui.toast_until, SDL_GetTicks()) &&
