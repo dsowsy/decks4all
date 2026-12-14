@@ -170,12 +170,18 @@ on both decks. Confirm the face buttons by position (Y left, B bottom, X
 top, A right), then try Grid Editor and the menu Quit. For a hardware test,
 also check stick travel and click, audio with key lock on both decks, and
 DSP/FPS and memory with stem tracks. Try USB input if you use it.
-`roms/ports/decks4all/log.txt` records the detected device, panel, pad mode,
-audio driver and periodic memory use. With no overrides, the RG40XX V
-KNULLI launcher should report `input: sticks=single pad=gc`; this shows the
-profile selected, not that SDL recognized every physical input. PortMaster
-platform support is not confirmation that this app build has passed those
-physical checks.
+`roms/ports/decks4all/log.txt` is overwritten on each launch. It records
+PortMaster setup, the detected device and pad mode, and any application
+startup errors. With no overrides, the RG40XX V KNULLI launcher should
+report `input: sticks=single pad=gc`; that confirms the profile, not that
+SDL recognized every physical input.
+
+If decks4all returns to the Ports menu, check that `decks4all.sh` and the
+`decks4all/` folder are side by side, then launch once and check
+`roms/ports/decks4all/log.txt`. If no file appears, look for `[launcher]`
+messages in `system/logs/es_launch_stdout.log` or `es_launch_stderr.log`
+on the KNULLI share, if present. `es_script_stdout.log` is for system
+hooks and does not contain the port's output.
 
 ## Getting started
 Opens on BROWSE, in the folder you browsed last (at first: the music
