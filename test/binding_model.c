@@ -178,6 +178,8 @@ int main(void) {
            g_midi_map[ACT_B_EQ_MID].num == 127);
     assert(input_axis_option("enabled", 1) == 0 && input_axis_option("deadzone", 12) == 25);
     assert(input_axis_option("invert_x", 1) == 1 && input_axis_option("swap", 0) == 1);
+    assert(!input_axis_set("deadzone", 96));
+    assert(input_axis_set("invert_y", 1));
     assert(input_assign(IC_DECK, ACT_BROWSER, LAYER_PLAIN, 0, B_R1, 0, msg, sizeof msg) == 1);
     assert(input_assign(IC_DECK, IA_START_LAYER, LAYER_PLAIN, 0, B_R3, 0, msg, sizeof msg) == 1);
     assert(input_assign(IC_DECK, ACT_A_PLAY, LAYER_PLAIN, 0, B_START, 0, msg, sizeof msg) == 1);
@@ -190,10 +192,12 @@ int main(void) {
     assert(input_lookup(IC_DECK, LAYER_PLAIN, 0, B_SELECT) == IA_BACKSPIN);
     assert(!input_start_tap(0, B_START));
     assert(input_axis_option("deadzone", 12) == 25 && input_axis_option("enabled", 1) == 0);
+    assert(input_axis_option("invert_y", 0) == 1);
     read_file(path, before, sizeof before);
     assert(setenv("OD2_SAFE_BINDINGS", "1", 1) == 0);
     mapping_load(dir);
     assert(input_axis_option("deadzone", 12) == 12 && input_axis_option("enabled", 1) == 1);
+    assert(!input_axis_set("swap", 1));
     mapping_save();
     read_file(path, after, sizeof after);
     assert(!strcmp(before, after));

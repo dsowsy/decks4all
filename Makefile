@@ -4,6 +4,7 @@
 #
 #   make host       quick desktop build for this machine (needs sdl2-config)
 #   make test       offline smoke test of the host build (screenshots, no audio device)
+#   make test-input binding model and scripted pad/keyboard workflows (Python 3)
 #   make drawcount  host build that logs draw calls and overdraw per frame (test/drawcount.h)
 #
 #   make aarch64    handheld binary   build/decks4all.aarch64        (aarch64-linux-gnu-gcc, SDL2 in cross/)
@@ -82,8 +83,16 @@ test: build/decks4all.host
 	OD2_TEST=1 OD2_MUSIC="$(MUSIC)" OD2_DATA=build/testdata OD2_WAIT_LIBRARY=1 OD2_SECONDS=8 \
 	  OD2_SCRIPT="0:browser=1,1:shot=build/browser.png" SDL_VIDEODRIVER=dummy ./build/decks4all.host
 
-test-input: build/decks4all.host
+test-input: build/decks4all.host build/binding-model
+	./build/binding-model
 	python3 test/input_workflows.py $<
+
+build/input-test-main.o: src/main.c $(HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) $$(sdl2-config --cflags) $(HOST_FLAGS) -Dmain=decks4all_main -c $< -o $@
+
+build/binding-model: test/binding_model.c build/input-test-main.o $(filter-out src/main.c,$(SRC)) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $$(sdl2-config --cflags --libs) $(HOST_FLAGS) -lm -lpthread
 
 # ---- handheld (PortMaster) ---------------------------------------------------------
 # aarch64-linux-gnu-gcc when installed, else zig cc (glibc 2.29: runs on

@@ -33,7 +33,8 @@ def run(data, music, commands, **overrides):
     env = dict(clean, SDL_VIDEODRIVER="dummy", OD2_TEST="1", OD2_TEST_INPUT="1",
                OD2_DATA=str(data), OD2_MUSIC=str(music), OD2_WAIT_LIBRARY="1",
                OD2_SECONDS="4", OD2_SCRIPT=commands, OD2_STICK_LAYOUT="single",
-               OD2_RATE="22050", **overrides)
+               OD2_RATE="22050")
+    env.update(overrides)
     result = subprocess.run([str(BINARY)], env=env, text=True, capture_output=True, check=True, timeout=60)
     return result.stderr
 
@@ -105,6 +106,20 @@ midi cc 1 7 B_VOL
     check(log, r"safe bindings", r"context 1")
     assert (data / "mapping.conf").read_text() == custom
 
+    capture = root / "capture"
+    capture.mkdir()
+    # The first action is Deck A Cue. Review a collision, cancel it, then
+    # wait longer than the old six-second deadline and confirm a different one.
+    log = run(capture, music, ",".join([
+        "0:settings=1", "0:sub=1", tap(.1, "A"), tap(.2, "UP"), tap(.3, "A"),
+        tap(.5, "L2"), tap(.6, "B"),
+        tap(.7, "A"), tap(.8, "UP"), tap(.9, "A"),
+        tap(7.5, "R2"), tap(7.6, "A"), tap(7.7, "B"),
+    ]), OD2_SECONDS="8")
+    check(log, r"mapping: saved")
+    saved = (capture / "mapping.conf").read_text()
+    assert "pad plain R2 A_CUE\n" in saved and "pad plain L2 A_LOOP\n" in saved, saved
+
     shutil.copyfile(ROOT / "port/decks4all/examples/chord-free.mapping.conf", data / "mapping.conf")
     (data / "settings.conf").write_text("access_layer_mode = 1\naccess_repeat = 2\n")
     log = run(data, music, ",".join([
@@ -114,9 +129,20 @@ midi cc 1 7 B_VOL
         tap(0.8, "SELECT"), tap(0.9, "L1"), "0.95:inputstate",
         tap(1, "START"), tap(1.1, "L2"), "1.15:edlog", tap(1.2, "X"), tap(1.3, "R1"),
         "1.35:inputstate", "1.36:edlog", tap(1.37, "A"), tap(1.4, "B"), "1.45:inputstate",
+        tap(1.5, "R2"), tap(1.6, "UP"), tap(1.7, "A"), "1.75:inputstate",
     ]), OD2_STICK_DISABLED="1")
     check(log, r"context 0 layer 0 focus B .*tracks 1/1", r"context 0 layer 1 focus B",
           r"layer 0 focus B .*jog 0\.00/0\.45", r"layer 0 focus B .*jog 0\.00/0\.00",
-          r"volume 1\.000/0\.950", r"edlog:", r"context 9 .*scrub fine", r"edlog:", r"context 1")
+          r"volume 1\.000/0\.950", r"edlog:", r"context 9 .*scrub fine", r"edlog:", r"context 1",
+          r"context 2 .*quit 1")
+
+    log = run(data, music, ",".join([
+        key(0, "Return"), key(.1, "Down"), key(.2, "A"), key(.3, "Return"), key(.4, "K"),
+        key(.5, "Up"), "0.55:inputstate", key(.6, "Left Shift"), "0.65:inputstate",
+        key(.7, "Q"), "0.75:inputstate", key(.8, "Return"), key(.9, "P"),
+        key(1, "Up"), key(1.1, "L"), "1.2:inputstate",
+    ]))
+    check(log, r"context 0 layer 0 focus B .*tracks 1/1", r"context 0 layer 1 focus B",
+          r"layer 0 focus B .*volume 1\.000/0\.950", r"context 2 .*quit 1")
 
 print("Offline controller and keyboard workflows passed")
